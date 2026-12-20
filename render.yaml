@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: tro-chuyen
+    runtime: docker
+    plan: starter          # gói có ổ đĩa lưu dữ liệu (trả phí nhỏ)
+    disk:
+      name: data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: DEFAULT_COUNTRY_CODE
+        value: "84"
+      - key: DEV_SHOW_OTP
+        value: "1"         # chỉ để thử với người nhà; xóa dòng này khi đã gắn SMS thật

@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="vi"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<title>Trò chuyện</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#3b6cf6">
+<link rel="icon" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
+<style>
+:root{--bg:#f4f5f9;--panel:#fff;--t:#1c2230;--m:#707a8c;--l:#e4e7ee;--a:#3b6cf6;--me:#3b6cf6;--them:#fff;--bad:#dc2626}
+@media(prefers-color-scheme:dark){:root{--bg:#10131a;--panel:#1a1f2c;--t:#eef0f6;--m:#98a1b3;--l:#2a3144;--a:#7a9bff;--me:#4a6fe0;--them:#232a3b}}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--t);font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overscroll-behavior:none}
+#app{height:100%;max-width:800px;margin:0 auto;display:flex;flex-direction:column;background:var(--bg);padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
+.hdr{display:flex;align-items:center;gap:10px;padding:10px 14px;background:var(--panel);border-bottom:1px solid var(--l)}
+.hdr h1{font-size:18px;margin:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button{font:inherit;color:var(--t);cursor:pointer}
+.ic{border:0;background:none;font-size:20px;padding:6px 8px;border-radius:10px}
+.btn{border:0;background:var(--a);color:#fff;padding:12px 18px;border-radius:12px;font-weight:600}
+.btn.s{background:var(--panel);color:var(--t);border:1px solid var(--l)}
+.btn:disabled{opacity:.5}
+input,textarea{font:inherit;color:var(--t);background:var(--panel);border:1px solid var(--l);border-radius:12px;padding:12px 14px;width:100%;outline:none}
+.center{margin:auto;width:min(380px,92%);display:flex;flex-direction:column;gap:12px;text-align:center}
+.center h1{margin:0;font-size:28px}.err{color:var(--bad);font-size:14px;min-height:18px}.sub{color:var(--m);font-size:14px}
+#convs,#msgs{flex:1;overflow-y:auto}
+.cv{display:flex;gap:12px;padding:12px 14px;border-bottom:1px solid var(--l);background:var(--panel);cursor:pointer;align-items:center}
+.av{width:46px;height:46px;border-radius:50%;background:var(--a);color:#fff;display:grid;place-items:center;font-weight:700;flex:none}
+.cv .b{flex:1;min-width:0}.cv .n{display:flex;justify-content:space-between;gap:8px;font-weight:600}
+.cv .n small,.cv .p{color:var(--m);font-weight:400}.cv .p{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bd{background:var(--a);color:#fff;border-radius:99px;font-size:12px;padding:1px 7px;font-weight:700}
+#msgs{padding:12px;display:flex;flex-direction:column;gap:3px}
+.m{max-width:80%;padding:8px 12px;border-radius:16px;background:var(--them);border:1px solid var(--l);align-self:flex-start;overflow-wrap:anywhere;white-space:pre-wrap}
+.m.me{align-self:flex-end;background:var(--me);color:#fff;border-color:transparent}
+.m img{max-width:100%;max-height:320px;border-radius:10px;display:block;margin:-2px 0 4px;cursor:zoom-in}
+.m .t{display:block;font-size:11px;opacity:.65;text-align:right;margin-top:2px}
+.who{font-size:12px;color:var(--m);margin:8px 6px 0}.who.me{align-self:flex-end}
+.bar{display:flex;gap:8px;padding:10px 12px;background:var(--panel);border-top:1px solid var(--l);align-items:flex-end}
+.bar textarea{border-radius:20px;resize:none;max-height:120px;padding:10px 14px}
+.typing{font-size:12px;color:var(--m);padding:0 16px 4px;height:18px}
+.fab{position:fixed;right:20px;bottom:calc(24px + env(safe-area-inset-bottom));width:56px;height:56px;border-radius:50%;border:0;background:var(--a);color:#fff;font-size:26px;box-shadow:0 4px 14px rgba(0,0,0,.25)}
+.sheet{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:flex-end;justify-content:center;z-index:5}
+.sheet>div{background:var(--panel);width:min(560px,100%);border-radius:20px 20px 0 0;padding:18px;display:flex;flex-direction:column;gap:10px}
+.hide{display:none!important}.empty{color:var(--m);text-align:center;padding:40px 20px}
+.lb{position:fixed;inset:0;background:#000d;display:grid;place-items:center;z-index:9}.lb img{max-width:96%;max-height:92%}
+.banner{background:var(--a);color:#fff;padding:8px 14px;font-size:14px;display:flex;gap:10px;align-items:center}.banner button{margin-left:auto;background:#fff3;border:0;color:#fff;border-radius:8px;padding:4px 10px}
+</style></head><body><div id="app"></div>
+<script>
+const $=(s,r=document)=>r.querySelector(s);
+const E=(tag,props={},...kids)=>{const e=document.createElement(tag);for(const k in props){if(k==='class')e.className=props[k];else if(k.startsWith('on'))e[k]=props[k];else e.setAttribute(k,props[k])}kids.flat().forEach(c=>e.append(c))   ;return e};
+let S={token:localStorage.getItem('tok'),me:null,convs:[],cur:null,msgs:[],ws:null,users:{},typing:{}};
+const app=$('#app');
+async function api(path,opt={}){
+  const r=await fetch(path,{method:opt.method||(opt.body?'POST':'GET'),headers:{...(opt.raw?{'Content-Type':opt.type}:{'Content-Type':'application/json'}),...(S.token?{Authorization:'Bearer '+S.token}:{})},body:opt.raw?opt.body:(opt.body&&JSON.stringify(opt.body))});
+  const j=await r.json().catch(()=>({}));
+  if(r.status===401&&S.token){logout(true)}
+  if(!r.ok)throw new Error(j.error||'Lỗi '+r.status);return j}
+const initials=n=>(n||'?').trim().split(/\s+/).slice(-2).map(w=>w[0]).join('').toUpperCase();
+const hhmm=t=>{const d=new Date(t),n=new Date(),p=x=>('0'+x).slice(-2);return d.toDateString()===n.toDateString()?p(d.getHours())+':'+p(d.getMinutes()):p(d.getDate())+'/'+p(d.getMonth()+1)};
+function logout(silent){try{if(!silent&&S.token)api('/api/logout',{body:{}}).catch(()=>{})}catch(e){}localStorage.removeItem('tok');S.token=null;S.ws&&S.ws.close();S.me=null;loginUI()}
+
+// ---------- Đăng nhập
+function loginUI(){
+  app.textContent='';let phone='';
+  const err=E('div',{class:'err'}),inp=E('input',{type:'tel',placeholder:'Số điện thoại, ví dụ 0912345678',autocomplete:'tel'}),
+  go=E('button',{class:'btn'},'Nhận mã xác nhận');
+  go.onclick=async()=>{err.textContent='';go.disabled=true;try{const r=await api('/api/otp',{body:{phone:inp.value}});phone=r.phone;codeUI(phone,r.devCode)}catch(e){err.textContent=e.message}go.disabled=false};
+  app.append(E('div',{class:'center'},E('div',{style:'font-size:56px'},'💬'),E('h1',{},'Trò chuyện'),E('div',{class:'sub'},'Nhập số điện thoại để đăng nhập hoặc tạo tài khoản.'),inp,err,go))}
+function codeUI(phone,dev){
+  app.textContent='';
+  const err=E('div',{class:'err'}),code=E('input',{inputmode:'numeric',maxlength:6,placeholder:'Mã 6 số',autocomplete:'one-time-code'}),
+  name=E('input',{placeholder:'Tên của bạn (nếu là lần đầu)',maxlength:40}),go=E('button',{class:'btn'},'Đăng nhập'),back=E('button',{class:'btn s'},'Đổi số');
+  back.onclick=loginUI;
+  go.onclick=async()=>{err.textContent='';go.disabled=true;try{const r=await api('/api/verify',{body:{phone,code:code.value,name:name.value}});S.token=r.token;localStorage.setItem('tok',r.token);S.me=r.user;
+    if(r.isNew&&!name.value.trim()){nameUI()}else boot()}catch(e){err.textContent=e.message;go.disabled=false}};
+  app.append(E('div',{class:'center'},E('h1',{},'Nhập mã'),E('div',{class:'sub'},'Mã đã gửi tới +'+phone+(dev?' (chế độ thử: '+dev+')':'')),code,name,err,go,back))}
+function nameUI(){
+  app.textContent='';const n=E('input',{placeholder:'Tên hiển thị',maxlength:40}),err=E('div',{class:'err'}),go=E('button',{class:'btn'},'Tiếp tục');
+  go.onclick=async()=>{try{S.me=await api('/api/me',{method:'PUT',body:{name:n.value}});boot()}catch(e){err.textContent=e.message}};
+  app.append(E('div',{class:'center'},E('h1',{},'Bạn tên gì?'),n,err,go))}
+
+// ---------- Danh sách
+async function boot(){
+  try{S.me=await api('/api/me')}catch(e){return}
+  if(!S.me.name||S.me.name===('+'+S.me.phone))return nameUI();
+  connect();await loadConvs();listUI();setupPush();
+  if(location.hash.startsWith('#c')){const c=S.convs.find(x=>x.id==location.hash.slice(2));c&&openConv(c)}}
+async function loadConvs(){S.convs=await api('/api/convs');S.convs.forEach(c=>c.members.forEach(m=>S.users[m.id]=m))}
+function listUI(){
+  S.cur=null;app.textContent='';
+  const list=E('div',{id:'convs'});
+  app.append(E('div',{class:'hdr'},E('h1',{},'Trò chuyện'),E('button',{class:'ic',title:'Tài khoản',onclick:accountSheet},'⚙️')),list,E('button',{class:'fab',onclick:newSheet,'aria-label':'Chat mới'},'✎'));
+  drawList()}
+function drawList(){
+  const list=$('#convs');if(!list)return;list.textContent='';
+  if(!S.convs.length)list.append(E('div',{class:'empty'},'Chưa có cuộc trò chuyện nào.\nBấm ✎ để nhắn cho bạn bè bằng số điện thoại.'));
+  S.convs.forEach(c=>list.append(E('div',{class:'cv',onclick:()=>openConv(c)},E('div',{class:'av'},c.type==='group'?'👥':initials(c.title)),
+    E('div',{class:'b'},E('div',{class:'n'},E('span',{},c.title),E('small',{},c.last?hhmm(c.last.created):'')),
+    E('div',{class:'n'},E('span',{class:'p'},c.last?((c.type==='group'&&c.last.sender?c.last.sender+': ':'')+(c.last.image?'📷 Ảnh':c.last.text)):'Chưa có tin nhắn'),c.unread?E('span',{class:'bd'},c.unread):'')))))}
+
+// ---------- Phòng chat
+async function openConv(c){
+  S.cur=c;history.replaceState(null,'','#c'+c.id);app.textContent='';
+  const msgs=E('div',{id:'msgs'}),ty=E('div',{class:'typing',id:'ty'}),ta=E('textarea',{rows:1,placeholder:'Nhập tin nhắn…'}),
+  file=E('input',{type:'file',accept:'image/*',class:'hide'}),send=E('button',{class:'ic',style:'color:var(--a)'},'➤'),pic=E('button',{class:'ic'},'📷');
+  app.append(E('div',{class:'hdr'},E('button',{class:'ic',onclick:()=>{history.replaceState(null,'','#');loadConvs().then(listUI)}},'←'),E('div',{class:'av',style:'width:36px;height:36px'},c.type==='group'?'👥':initials(c.title)),E('h1',{},c.title)),msgs,ty,E('div',{class:'bar'},pic,file,ta,send));
+  S.msgs=await api(`/api/convs/${c.id}/messages`);drawMsgs();msgs.scrollTop=msgs.scrollHeight;api(`/api/convs/${c.id}/read`,{body:{}});c.unread=0;
+  const doSend=async(image)=>{const text=ta.value.trim();if(!text&&!image)return;ta.value='';grow();try{await api(`/api/convs/${c.id}/messages`,{body:{text,image}})}catch(e){ta.value=text;alert(e.message)}};
+  const grow=()=>{ta.style.height='auto';ta.style.height=Math.min(120,ta.scrollHeight)+'px'};
+  let lt=0;ta.oninput=()=>{grow();if(S.ws&&Date.now()-lt>2500){lt=Date.now();S.ws.send(JSON.stringify({type:'typing',conv:c.id}))}};
+  ta.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!/Mobi|Android/i.test(navigator.userAgent)){e.preventDefault();doSend()}};
+  send.onclick=()=>doSend();pic.onclick=()=>file.click();
+  file.onchange=async()=>{const f=file.files[0];if(!f)return;pic.textContent='⏳';try{const blob=await shrink(f);const r=await api('/api/upload',{raw:true,type:blob.type,body:blob});await doSend(r.url)}catch(e){alert(e.message)}pic.textContent='📷';file.value=''}}
+// Thu nhỏ ảnh trước khi gửi để tiết kiệm dữ liệu
+function shrink(f){return new Promise((ok,no)=>{if(f.type==='image/gif'||f.size<400e3)return ok(f);const i=new Image();i.onload=()=>{const k=Math.min(1,1600/Math.max(i.width,i.height)),c=document.createElement('canvas');c.width=i.width*k;c.height=i.height*k;c.getContext('2d').drawImage(i,0,0,c.width,c.height);c.toBlob(b=>b?ok(b):no(new Error('Không đọc được ảnh')),'image/jpeg',.82)};i.onerror=()=>no(new Error('Không đọc được ảnh'));i.src=URL.createObjectURL(f)})}
+function drawMsgs(){
+  const box=$('#msgs');if(!box)return;const near=box.scrollHeight-box.scrollTop-box.clientHeight<150;box.textContent='';let last=null;
+  S.msgs.forEach(m=>{const mine=m.sender===S.me.id;
+    if(S.cur.type==='group'&&m.sender!==last&&!mine)box.append(E('div',{class:'who'},(S.users[m.sender]||{}).name||'?'));last=m.sender;
+    const d=E('div',{class:'m'+(mine?' me':'')});
+    if(m.image){const im=E('img',{src:m.image,loading:'lazy',alt:'Ảnh'});im.onclick=()=>{const lb=E('div',{class:'lb',onclick:()=>lb.remove()},E('img',{src:m.image}));document.body.append(lb)};d.append(im)}
+    if(m.text)d.append(document.createTextNode(m.text));d.append(E('span',{class:'t'},hhmm(m.created)));box.append(d)});
+  if(near)box.scrollTop=box.scrollHeight}
+
+// ---------- Realtime
+function connect(){
+  if(S.ws)S.ws.close();const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws?token='+S.token);S.ws=ws;
+  ws.onmessage=async e=>{const d=JSON.parse(e.data);
+    if(d.type==='message'){const m=d.msg;
+      if(S.cur&&S.cur.id===m.conv){if(!S.msgs.find(x=>x.id===m.id)){S.msgs.push(m);drawMsgs();if(m.sender!==S.me.id&&document.visibilityState==='visible')api(`/api/convs/${m.conv}/read`,{body:{}})}}
+      else{await loadConvs();if(!S.cur)drawList()}}
+    else if(d.type==='conv'){await loadConvs();if(!S.cur)drawList()}
+    else if(d.type==='typing'&&S.cur&&S.cur.id===d.conv){const n=(S.users[d.user]||{}).name||'';const t=$('#ty');if(t){t.textContent=n+' đang nhập…';clearTimeout(S.tt);S.tt=setTimeout(()=>t.textContent='',3000)}}};
+  ws.onclose=()=>{if(S.token)setTimeout(()=>{if(S.token&&S.ws===ws)connect()},2000)}}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&S.token){if(!S.ws||S.ws.readyState>1)connect();if(S.cur)openConvRefresh()}});
+async function openConvRefresh(){if(!S.cur)return;S.msgs=await api(`/api/convs/${S.cur.id}/messages`);drawMsgs()}
+
+// ---------- Tạo chat / nhóm / tài khoản
+function sheet(...kids){const s=E('div',{class:'sheet',onclick:e=>{if(e.target===s)s.remove()}},E('div',{},...kids));document.body.append(s);return s}
+function newSheet(){
+  const err=E('div',{class:'err'}),ph=E('input',{type:'tel',placeholder:'Số điện thoại người nhận'}),go=E('button',{class:'btn'},'Bắt đầu chat'),g=E('button',{class:'btn s'},'👥 Tạo nhóm');
+  const s=sheet(E('h2',{style:'margin:0'},'Chat mới'),ph,err,go,g);
+  go.onclick=async()=>{try{const c=await api('/api/convs',{body:{type:'dm',phones:[ph.value]}});await loadConvs();s.remove();openConv(S.convs.find(x=>x.id===c.id)||c)}catch(e){err.textContent=e.message}};
+  g.onclick=()=>{s.remove();const err=E('div',{class:'err'}),t=E('input',{placeholder:'Tên nhóm',maxlength:40}),p=E('textarea',{rows:3,placeholder:'Số điện thoại thành viên, cách nhau bằng dấu phẩy'}),go=E('button',{class:'btn'},'Tạo nhóm');
+    const s2=sheet(E('h2',{style:'margin:0'},'Nhóm mới'),t,p,err,go);
+    go.onclick=async()=>{try{const c=await api('/api/convs',{body:{type:'group',title:t.value,phones:p.value.split(/[,\n;]+/).map(x=>x.trim()).filter(Boolean)}});await loadConvs();s2.remove();openConv(S.convs.find(x=>x.id===c.id)||c)}catch(e){err.textContent=e.message}}}}
+function accountSheet(){
+  const n=E('input',{value:S.me.name,maxlength:40}),sv=E('button',{class:'btn'},'Lưu tên'),lo=E('button',{class:'btn s'},'Đăng xuất'),nt=E('button',{class:'btn s'},'🔔 Bật thông báo');
+  const ins=E('button',{class:'btn s'},'📲 Cài ứng dụng lên máy');ins.onclick=async()=>{if(dip){dip.prompt()}else alert('Android/Chrome: menu ⋮ → Cài đặt ứng dụng.\niPhone/Safari: nút Chia sẻ → Thêm vào Màn hình chính.')};
+  const s=sheet(E('h2',{style:'margin:0'},'Tài khoản'),E('div',{class:'sub'},'+'+S.me.phone),n,sv,nt,ins,lo);
+  sv.onclick=async()=>{S.me=await api('/api/me',{method:'PUT',body:{name:n.value}});s.remove()};lo.onclick=()=>{s.remove();logout()};nt.onclick=async()=>{await setupPush(true);s.remove()}}
+
+// ---------- Thông báo đẩy + cài app
+async function setupPush(force){
+  if(!('serviceWorker' in navigator)||!('PushManager' in window))return force&&alert('Trình duyệt này chưa hỗ trợ thông báo. Trên iPhone, hãy thêm ứng dụng vào Màn hình chính trước.');
+  const reg=await navigator.serviceWorker.ready;
+  if(Notification.permission==='default'&&!force)return showBanner();
+  const p=Notification.permission==='granted'?'granted':await Notification.requestPermission();if(p!=='granted')return;
+  const {key}=await api('/api/vapid');const u8=Uint8Array.from(atob(key.replace(/-/g,'+').replace(/_/g,'/')+'='.repeat((4-key.length%4)%4)),c=>c.charCodeAt(0));
+  let sub=await reg.pushManager.getSubscription();if(!sub)sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:u8});
+  await api('/api/push',{body:{subscription:sub.toJSON()}})}
+function showBanner(){const b=E('div',{class:'banner'},'Bật thông báo để không lỡ tin nhắn',E('button',{onclick:()=>{b.remove();setupPush(true)}},'Bật'));app.insertBefore(b,app.children[1]||null)}
+let dip;addEventListener('beforeinstallprompt',e=>{e.preventDefault();dip=e;});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js');
+S.token?boot():loginUI();
+</script></body></html>

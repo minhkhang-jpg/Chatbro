@@ -1,0 +1,4 @@
+{"name":"tro-chuyen","version":"1.0.0","private":true,"main":"server.js",
+ "engines":{"node":">=22.13"},
+ "scripts":{"start":"node server.js","test":"node test.js"},
+ "dependencies":{"express":"^4.19.2","ws":"^8.18.0","web-push":"^3.6.7"}}
