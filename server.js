@@ -33,7 +33,7 @@ async function hashPw(pw) { const salt = crypto.randomBytes(16); return salt.toS
 async function checkPw(pw, stored) { const [s, h] = stored.split(':'); return crypto.timingSafeEqual(await scrypt(pw, Buffer.from(s, 'hex')), Buffer.from(h, 'hex')); }
 
 const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, phone TEXT UNIQUE, name TEXT, created INTEGER, pass TEXT)`,
+  `CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, phone TEXT UNIQUE, name TEXT, created INTEGER, pass TEXT, email TEXT)`,
   `CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, user_id INTEGER, created INTEGER)`,
   `CREATE TABLE IF NOT EXISTS convs(id INTEGER PRIMARY KEY, type TEXT, title TEXT, dm_key TEXT UNIQUE, created_by INTEGER, created INTEGER)`,
   `CREATE TABLE IF NOT EXISTS members(conv_id INTEGER, user_id INTEGER, last_read INTEGER DEFAULT 0, PRIMARY KEY(conv_id,user_id))`,
@@ -42,6 +42,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS push(endpoint TEXT PRIMARY KEY, user_id INTEGER, sub TEXT)`,
   `CREATE TABLE IF NOT EXISTS uploads(name TEXT PRIMARY KEY, type TEXT, data BLOB, created INTEGER)`,
   `CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT)`,
+  `CREATE TABLE IF NOT EXISTS resets(phone TEXT PRIMARY KEY, hash TEXT, exp INTEGER, tries INTEGER DEFAULT 0, sent INTEGER)`,
 ];
 
 function normPhone(p) {
@@ -50,6 +51,14 @@ function normPhone(p) {
   return /^\d{9,15}$/.test(d) ? d : null;
 }
 
+async function sendMail(to, subject, text) {
+  const url = process.env.MAIL_WEBHOOK_URL, secret = process.env.MAIL_SECRET;
+  if (!url) { console.log(`[EMAIL giả lập] tới ${to}: ${text}`); return; }
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ secret, to, subject, text }), redirect: 'follow' });
+  const t = (await r.text()).trim();
+  if (!r.ok || t !== 'ok') throw new Error('Gửi email lỗi: ' + t.slice(0, 80));
+}
+const EMAIL_RE = /^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$/;
 const clients = new Map(); // userId -> Set<ws>
 const toUser = (uid, payload) => (clients.get(uid) || []).forEach(ws => ws.readyState === 1 && ws.send(JSON.stringify(payload)));
 const pub = (u) => u && { id: u.id, name: u.name || ('+' + u.phone), phone: u.phone };
@@ -58,6 +67,7 @@ const isMember = async (cid, uid) => !!(await q1('SELECT 1 x FROM members WHERE 
 async function main() {
   await db.batch(SCHEMA.map(sql => ({ sql, args: [] })), 'write');
   try { await db.execute('ALTER TABLE users ADD COLUMN pass TEXT'); } catch (e) { /* đã có cột */ }
+  try { await db.execute('ALTER TABLE users ADD COLUMN email TEXT'); } catch (e) { /* đã có cột */ }
   // Tài khoản tạo bằng OTP trước đây không có mật khẩu: giải phóng số điện thoại và đăng xuất để không ai chiếm được
   await run(`DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE pass IS NULL)`);
   await run(`UPDATE users SET phone='old-'||id||'-'||phone WHERE pass IS NULL AND phone NOT LIKE 'old-%'`);
@@ -115,9 +125,11 @@ async function main() {
     const phone = normPhone(req.body.phone), password = String(req.body.password || ''), name = String(req.body.name || '').trim().slice(0, 40);
     if (!phone) return res.status(400).json({ error: 'Số điện thoại không hợp lệ' });
     if (!name) return res.status(400).json({ error: 'Hãy nhập tên của bạn' });
+    const email = String(req.body.email || '').trim().toLowerCase();
+    if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Hãy nhập email hợp lệ (dùng khi quên mật khẩu)' });
     if (password.length < 6 || password.length > 100) return res.status(400).json({ error: 'Mật khẩu cần từ 6 ký tự' });
     if (await q1('SELECT 1 x FROM users WHERE phone=?', phone)) return res.status(409).json({ error: 'Số này đã có tài khoản, hãy đăng nhập' });
-    await run('INSERT INTO users(phone,name,pass,created) VALUES(?,?,?,?)', phone, name, await hashPw(password), Date.now());
+    await run('INSERT INTO users(phone,name,pass,email,created) VALUES(?,?,?,?,?)', phone, name, await hashPw(password), email, Date.now());
     await issue(await q1('SELECT * FROM users WHERE phone=?', phone), res);
   }));
   app.post('/api/login', wrap(async (req, res) => {
@@ -128,7 +140,43 @@ async function main() {
     if (!u || !u.pass || !(await checkPw(password, u.pass))) { fail(key); return res.status(400).json({ error: 'Sai số điện thoại hoặc mật khẩu' }); }
     tries.delete(key); await issue(u, res);
   }));
-  app.get('/api/me', auth, wrap(async (req, res) => res.json(pub(await q1('SELECT * FROM users WHERE id=?', req.uid)))));
+  // ---- Quên mật khẩu: gửi mã 6 số về email khôi phục
+  app.post('/api/forgot', wrap(async (req, res) => {
+    const phone = normPhone(req.body.phone);
+    const generic = { ok: true, message: 'Nếu số này có email khôi phục, mã đã được gửi. Hãy kiểm tra hộp thư (cả mục Spam).' };
+    if (!phone) return res.status(400).json({ error: 'Số điện thoại không hợp lệ' });
+    const r0 = await q1('SELECT sent FROM resets WHERE phone=?', phone);
+    if (r0 && Date.now() - r0.sent < 30000) return res.status(429).json({ error: 'Vui lòng đợi 30 giây để gửi lại mã' });
+    const u = await q1('SELECT * FROM users WHERE phone=?', phone);
+    if (u && u.email) {
+      const code = String(crypto.randomInt(100000, 1000000));
+      await run('INSERT OR REPLACE INTO resets(phone,hash,exp,tries,sent) VALUES(?,?,?,0,?)', phone, sha(phone + code), Date.now() + 10 * 60000, Date.now());
+      try { await sendMail(u.email, 'Mã đặt lại mật khẩu Trò chuyện', `Mã đặt lại mật khẩu của bạn là ${code}. Mã có hiệu lực 10 phút. Nếu không phải bạn yêu cầu, hãy bỏ qua email này.`); }
+      catch (e) { console.error(e.message); return res.status(502).json({ error: 'Chưa gửi được email, hãy thử lại sau' }); }
+    }
+    res.json(generic);
+  }));
+  app.post('/api/reset', wrap(async (req, res) => {
+    const phone = normPhone(req.body.phone), code = String(req.body.code || ''), password = String(req.body.password || '');
+    if (password.length < 6 || password.length > 100) return res.status(400).json({ error: 'Mật khẩu mới cần từ 6 ký tự' });
+    const r = phone && await q1('SELECT * FROM resets WHERE phone=?', phone);
+    if (!r || r.exp < Date.now() || r.tries >= 5) return res.status(400).json({ error: 'Mã hết hạn, hãy gửi lại mã' });
+    if (r.hash !== sha(phone + code)) { await run('UPDATE resets SET tries=tries+1 WHERE phone=?', phone); return res.status(400).json({ error: 'Mã không đúng' }); }
+    const u = await q1('SELECT * FROM users WHERE phone=?', phone);
+    if (!u) return res.status(400).json({ error: 'Mã hết hạn, hãy gửi lại mã' });
+    await run('UPDATE resets SET exp=0 WHERE phone=?', phone);
+    await run('UPDATE users SET pass=? WHERE id=?', await hashPw(password), u.id);
+    await run('DELETE FROM sessions WHERE user_id=?', u.id);   // đăng xuất mọi thiết bị cũ
+    tries.delete(phone + '|' + req.ip);
+    await issue(u, res);
+  }));
+  app.put('/api/me/email', auth, wrap(async (req, res) => {
+    const email = String(req.body.email || '').trim().toLowerCase(), u = await q1('SELECT * FROM users WHERE id=?', req.uid);
+    if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Email không hợp lệ' });
+    if (!u.pass || !(await checkPw(String(req.body.password || ''), u.pass))) return res.status(400).json({ error: 'Mật khẩu hiện tại không đúng' });
+    await run('UPDATE users SET email=? WHERE id=?', email, req.uid); res.json({ ok: true, email });
+  }));
+  app.get('/api/me', auth, wrap(async (req, res) => { const u = await q1('SELECT * FROM users WHERE id=?', req.uid); res.json({ ...pub(u), email: u.email || '' }); }));
   app.put('/api/me', auth, wrap(async (req, res) => {
     const name = String(req.body.name || '').trim().slice(0, 40);
     if (!name) return res.status(400).json({ error: 'Tên không được để trống' });

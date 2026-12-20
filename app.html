@@ -59,19 +59,35 @@ const initials=n=>(n||'?').trim().split(/\s+/).slice(-2).map(w=>w[0]).join('').t
 const hhmm=t=>{const d=new Date(t),n=new Date(),p=x=>('0'+x).slice(-2);return d.toDateString()===n.toDateString()?p(d.getHours())+':'+p(d.getMinutes()):p(d.getDate())+'/'+p(d.getMonth()+1)};
 function logout(silent){try{if(!silent&&S.token)api('/api/logout',{body:{}}).catch(()=>{})}catch(e){}localStorage.removeItem('tok');S.token=null;S.ws&&S.ws.close();S.me=null;loginUI()}
 
-// ---------- Đăng nhập / đăng ký bằng số điện thoại + mật khẩu
+// ---------- Đăng nhập / đăng ký / quên mật khẩu
 function loginUI(mode){
   if(mode!=='register')mode='login';app.textContent='';
   const login=mode==='login';
   const err=E('div',{class:'err'}),ph=E('input',{type:'tel',placeholder:'Số điện thoại, ví dụ 0912345678',autocomplete:'tel'}),
   name=E('input',{placeholder:'Tên của bạn',maxlength:40,class:login?'hide':''}),
+  em=E('input',{type:'email',placeholder:'Email khôi phục mật khẩu (Gmail...)',autocomplete:'email',class:login?'hide':''}),
   pw=E('input',{type:'password',placeholder:login?'Mật khẩu':'Tạo mật khẩu (từ 6 ký tự)',autocomplete:login?'current-password':'new-password'}),
   go=E('button',{class:'btn'},login?'Đăng nhập':'Tạo tài khoản'),
-  sw=E('button',{class:'btn s'},login?'Chưa có tài khoản? Đăng ký':'Đã có tài khoản? Đăng nhập');
-  sw.onclick=()=>loginUI(login?'register':'login');
-  go.onclick=async()=>{err.textContent='';go.disabled=true;try{const r=await api(login?'/api/login':'/api/register',{body:{phone:ph.value,password:pw.value,name:name.value}});S.token=r.token;localStorage.setItem('tok',r.token);S.me=r.user;boot()}catch(e){err.textContent=e.message;go.disabled=false}};
+  sw=E('button',{class:'btn s'},login?'Chưa có tài khoản? Đăng ký':'Đã có tài khoản? Đăng nhập'),
+  fg=E('button',{class:'btn s'+(login?'':' hide')},'Quên mật khẩu?');
+  sw.onclick=()=>loginUI(login?'register':'login');fg.onclick=()=>forgotUI(ph.value);
+  go.onclick=async()=>{err.textContent='';go.disabled=true;try{const r=await api(login?'/api/login':'/api/register',{body:{phone:ph.value,password:pw.value,name:name.value,email:em.value}});S.token=r.token;localStorage.setItem('tok',r.token);S.me=r.user;boot()}catch(e){err.textContent=e.message;go.disabled=false}};
   pw.onkeydown=e=>{if(e.key==='Enter')go.click()};
-  app.append(E('div',{class:'center'},E('div',{style:'font-size:56px'},'💬'),E('h1',{},'Trò chuyện'),E('div',{class:'sub'},login?'Đăng nhập bằng số điện thoại và mật khẩu.':'Tạo tài khoản mới.'),ph,name,pw,err,go,sw))}
+  app.append(E('div',{class:'center'},E('div',{style:'font-size:56px'},'💬'),E('h1',{},'Trò chuyện'),E('div',{class:'sub'},login?'Đăng nhập bằng số điện thoại và mật khẩu.':'Tạo tài khoản mới.'),ph,name,em,pw,err,go,fg,sw))}
+function forgotUI(phone){
+  app.textContent='';
+  const err=E('div',{class:'err'}),ph=E('input',{type:'tel',placeholder:'Số điện thoại của bạn',value:phone||'',autocomplete:'tel'}),
+  send=E('button',{class:'btn'},'Gửi mã về email'),
+  code=E('input',{inputmode:'numeric',maxlength:6,placeholder:'Mã 6 số trong email'}),
+  np=E('input',{type:'password',placeholder:'Mật khẩu mới (từ 6 ký tự)',autocomplete:'new-password'}),
+  ok=E('button',{class:'btn'},'Đặt lại mật khẩu'),back=E('button',{class:'btn s'},'Quay lại'),
+  info=E('div',{class:'sub'});
+  const step2=E('div',{class:'hide',style:'display:flex;flex-direction:column;gap:12px'},code,np,ok);
+  step2.classList.add('hide');
+  back.onclick=()=>loginUI();
+  send.onclick=async()=>{err.textContent='';send.disabled=true;try{const r=await api('/api/forgot',{body:{phone:ph.value}});info.textContent=r.message;step2.classList.remove('hide');send.textContent='Gửi lại mã'}catch(e){err.textContent=e.message}setTimeout(()=>send.disabled=false,30000)};
+  ok.onclick=async()=>{err.textContent='';ok.disabled=true;try{const r=await api('/api/reset',{body:{phone:ph.value,code:code.value,password:np.value}});S.token=r.token;localStorage.setItem('tok',r.token);S.me=r.user;boot()}catch(e){err.textContent=e.message;ok.disabled=false}};
+  app.append(E('div',{class:'center'},E('h1',{},'Quên mật khẩu'),E('div',{class:'sub'},'Mã đặt lại sẽ gửi về email bạn đã đăng ký.'),ph,send,info,step2,err,back))}
 function nameUI(){
   app.textContent='';const n=E('input',{placeholder:'Tên hiển thị',maxlength:40}),err=E('div',{class:'err'}),go=E('button',{class:'btn'},'Tiếp tục');
   go.onclick=async()=>{try{S.me=await api('/api/me',{method:'PUT',body:{name:n.value}});boot()}catch(e){err.textContent=e.message}};
@@ -145,7 +161,9 @@ function newSheet(){
 function accountSheet(){
   const n=E('input',{value:S.me.name,maxlength:40}),sv=E('button',{class:'btn'},'Lưu tên'),lo=E('button',{class:'btn s'},'Đăng xuất'),nt=E('button',{class:'btn s'},'🔔 Bật thông báo');
   const ins=E('button',{class:'btn s'},'📲 Cài ứng dụng lên máy');ins.onclick=async()=>{if(dip){dip.prompt()}else alert('Android/Chrome: menu ⋮ → Cài đặt ứng dụng.\niPhone/Safari: nút Chia sẻ → Thêm vào Màn hình chính.')};
-  const s=sheet(E('h2',{style:'margin:0'},'Tài khoản'),E('div',{class:'sub'},'+'+S.me.phone),n,sv,nt,ins,lo);
+  const em=E('input',{type:'email',placeholder:'Email khôi phục mật khẩu',value:S.me.email||''}),pwc=E('input',{type:'password',placeholder:'Mật khẩu hiện tại (để đổi email)',autocomplete:'current-password'}),esv=E('button',{class:'btn s'},'Lưu email'),emsg=E('div',{class:'sub'},S.me.email?'':'Chưa có email khôi phục. Hãy thêm để lấy lại tài khoản khi quên mật khẩu.');
+  esv.onclick=async()=>{try{const r=await api('/api/me/email',{method:'PUT',body:{email:em.value,password:pwc.value}});S.me.email=r.email;pwc.value='';emsg.textContent='Đã lưu email.'}catch(e){emsg.textContent=e.message}};
+  const s=sheet(E('h2',{style:'margin:0'},'Tài khoản'),E('div',{class:'sub'},'+'+S.me.phone),n,sv,em,pwc,esv,emsg,nt,ins,lo);
   sv.onclick=async()=>{S.me=await api('/api/me',{method:'PUT',body:{name:n.value}});s.remove()};lo.onclick=()=>{s.remove();logout()};nt.onclick=async()=>{await setupPush(true);s.remove()}}
 
 // ---------- Thông báo đẩy + cài app
