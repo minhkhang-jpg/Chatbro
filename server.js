@@ -1,4 +1,4 @@
-// Trò chuyện – máy chủ nhắn tin: đăng nhập OTP, chat 1-1 + nhóm, gửi ảnh, WebSocket, Web Push.
+// Trò chuyện – máy chủ nhắn tin: đăng nhập bằng số điện thoại + mật khẩu, chat 1-1 + nhóm, gửi ảnh, WebSocket, Web Push.
 // Dữ liệu lưu vào Turso (miễn phí, bền vững) nếu có TURSO_DATABASE_URL; nếu không thì dùng tệp SQLite cục bộ để thử.
 const express = require('express');
 const http = require('http');
@@ -11,7 +11,6 @@ const webpush = require('web-push');
 const PORT = process.env.PORT || 3000;
 const DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
 const CC = process.env.DEFAULT_COUNTRY_CODE || '84';       // 0912... -> 84912...
-const DEV_OTP = process.env.DEV_SHOW_OTP === '1';            // chỉ để thử: trả mã OTP trong phản hồi
 const REMOTE = !!process.env.TURSO_DATABASE_URL;
 
 let db;
@@ -29,10 +28,12 @@ const q1 = async (sql, ...a) => (await q(sql, ...a))[0];
 const run = async (sql, ...a) => { const r = await db.execute({ sql, args: a }); return { lastInsertRowid: Number(r.lastInsertRowid || 0) }; };
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const rnd = (n) => crypto.randomBytes(n).toString('hex');
+const scrypt = (pw, salt) => new Promise((ok, no) => crypto.scrypt(pw, salt, 32, (e, k) => e ? no(e) : ok(k)));
+async function hashPw(pw) { const salt = crypto.randomBytes(16); return salt.toString('hex') + ':' + (await scrypt(pw, salt)).toString('hex'); }
+async function checkPw(pw, stored) { const [s, h] = stored.split(':'); return crypto.timingSafeEqual(await scrypt(pw, Buffer.from(s, 'hex')), Buffer.from(h, 'hex')); }
 
 const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, phone TEXT UNIQUE, name TEXT, created INTEGER)`,
-  `CREATE TABLE IF NOT EXISTS otps(phone TEXT PRIMARY KEY, hash TEXT, exp INTEGER, tries INTEGER DEFAULT 0, sent INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, phone TEXT UNIQUE, name TEXT, created INTEGER, pass TEXT)`,
   `CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, user_id INTEGER, created INTEGER)`,
   `CREATE TABLE IF NOT EXISTS convs(id INTEGER PRIMARY KEY, type TEXT, title TEXT, dm_key TEXT UNIQUE, created_by INTEGER, created INTEGER)`,
   `CREATE TABLE IF NOT EXISTS members(conv_id INTEGER, user_id INTEGER, last_read INTEGER DEFAULT 0, PRIMARY KEY(conv_id,user_id))`,
@@ -48,16 +49,6 @@ function normPhone(p) {
   if (d.startsWith('+')) d = d.slice(1); else if (d.startsWith('0')) d = CC + d.slice(1);
   return /^\d{9,15}$/.test(d) ? d : null;
 }
-async function sendSms(phone, text) {
-  const { TWILIO_SID, TWILIO_TOKEN, TWILIO_FROM } = process.env;
-  if (TWILIO_SID && TWILIO_TOKEN && TWILIO_FROM) {
-    const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${TWILIO_SID}/Messages.json`, {
-      method: 'POST',
-      headers: { Authorization: 'Basic ' + Buffer.from(`${TWILIO_SID}:${TWILIO_TOKEN}`).toString('base64'), 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ To: '+' + phone, From: TWILIO_FROM, Body: text }) });
-    if (!r.ok) throw new Error('SMS lỗi ' + r.status);
-  } else console.log(`[SMS giả lập] +${phone}: ${text}`);
-}
 
 const clients = new Map(); // userId -> Set<ws>
 const toUser = (uid, payload) => (clients.get(uid) || []).forEach(ws => ws.readyState === 1 && ws.send(JSON.stringify(payload)));
@@ -66,6 +57,10 @@ const isMember = async (cid, uid) => !!(await q1('SELECT 1 x FROM members WHERE 
 
 async function main() {
   await db.batch(SCHEMA.map(sql => ({ sql, args: [] })), 'write');
+  try { await db.execute('ALTER TABLE users ADD COLUMN pass TEXT'); } catch (e) { /* đã có cột */ }
+  // Tài khoản tạo bằng OTP trước đây không có mật khẩu: giải phóng số điện thoại và đăng xuất để không ai chiếm được
+  await run(`DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE pass IS NULL)`);
+  await run(`UPDATE users SET phone='old-'||id||'-'||phone WHERE pass IS NULL AND phone NOT LIKE 'old-%'`);
 
   // Khóa VAPID cho Web Push: lưu trong CSDL để không đổi sau mỗi lần khởi động
   let kv = await q1(`SELECT v FROM kv WHERE k='vapid'`);
@@ -74,6 +69,7 @@ async function main() {
   webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:admin@example.com', VAPID.publicKey, VAPID.privateKey);
 
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '100kb' }));
   const FILES = { '/': 'app.html', '/index.html': 'app.html', '/sw.js': 'sw.js', '/manifest.webmanifest': 'manifest.webmanifest', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png' };
   app.get(Object.keys(FILES), (req, res) => { if (req.path === '/sw.js') res.set('Service-Worker-Allowed', '/'); res.sendFile(path.join(__dirname, FILES[req.path])); });
@@ -105,28 +101,32 @@ async function main() {
     res.json({ url: '/uploads/' + name });
   }));
 
-  // ---- Đăng nhập bằng OTP
-  app.post('/api/otp', wrap(async (req, res) => {
-    const phone = normPhone(req.body.phone);
-    if (!phone) return res.status(400).json({ error: 'Số điện thoại không hợp lệ' });
-    const o = await q1('SELECT sent FROM otps WHERE phone=?', phone);
-    if (o && Date.now() - o.sent < 30000) return res.status(429).json({ error: 'Vui lòng đợi 30 giây để gửi lại mã' });
-    const code = String(crypto.randomInt(100000, 1000000));
-    await run('INSERT OR REPLACE INTO otps(phone,hash,exp,tries,sent) VALUES(?,?,?,0,?)', phone, sha(phone + code), Date.now() + 5 * 60000, Date.now());
-    await sendSms(phone, `Mã đăng nhập Trò chuyện: ${code}`);
-    res.json({ ok: true, phone, ...(DEV_OTP ? { devCode: code } : {}) });
-  }));
-  app.post('/api/verify', wrap(async (req, res) => {
-    const phone = normPhone(req.body.phone), code = String(req.body.code || '');
-    const o = phone && await q1('SELECT * FROM otps WHERE phone=?', phone);
-    if (!o || o.exp < Date.now() || o.tries >= 5) return res.status(400).json({ error: 'Mã hết hạn, hãy gửi lại mã' });
-    if (o.hash !== sha(phone + code)) { await run('UPDATE otps SET tries=tries+1 WHERE phone=?', phone); return res.status(400).json({ error: 'Mã không đúng' }); }
-    await run('UPDATE otps SET exp=0 WHERE phone=?', phone);
-    let u = await q1('SELECT * FROM users WHERE phone=?', phone);
-    if (!u) { await run('INSERT INTO users(phone,name,created) VALUES(?,?,?)', phone, String(req.body.name || '').slice(0, 40), Date.now()); u = await q1('SELECT * FROM users WHERE phone=?', phone); }
+  // ---- Đăng ký / đăng nhập bằng số điện thoại + mật khẩu
+  const tries = new Map(); // chống đoán mật khẩu: tối đa 8 lần / 15 phút cho mỗi (số, IP)
+  const limited = (key) => { const t = tries.get(key); return t && t.until > Date.now() && t.n >= 8; };
+  const fail = (key) => { const t = tries.get(key); const now = Date.now();
+    if (!t || t.until < now) tries.set(key, { n: 1, until: now + 15 * 60000 }); else t.n++; };
+  async function issue(u, res, extra = {}) {
     const token = crypto.randomBytes(32).toString('hex');
     await run('INSERT INTO sessions(hash,user_id,created) VALUES(?,?,?)', sha(token), u.id, Date.now());
-    res.json({ token, user: pub(u), isNew: !u.name });
+    res.json({ token, user: pub(u), ...extra });
+  }
+  app.post('/api/register', wrap(async (req, res) => {
+    const phone = normPhone(req.body.phone), password = String(req.body.password || ''), name = String(req.body.name || '').trim().slice(0, 40);
+    if (!phone) return res.status(400).json({ error: 'Số điện thoại không hợp lệ' });
+    if (!name) return res.status(400).json({ error: 'Hãy nhập tên của bạn' });
+    if (password.length < 6 || password.length > 100) return res.status(400).json({ error: 'Mật khẩu cần từ 6 ký tự' });
+    if (await q1('SELECT 1 x FROM users WHERE phone=?', phone)) return res.status(409).json({ error: 'Số này đã có tài khoản, hãy đăng nhập' });
+    await run('INSERT INTO users(phone,name,pass,created) VALUES(?,?,?,?)', phone, name, await hashPw(password), Date.now());
+    await issue(await q1('SELECT * FROM users WHERE phone=?', phone), res);
+  }));
+  app.post('/api/login', wrap(async (req, res) => {
+    const phone = normPhone(req.body.phone), password = String(req.body.password || '');
+    const key = phone + '|' + req.ip;
+    if (limited(key)) return res.status(429).json({ error: 'Sai quá nhiều lần, hãy thử lại sau 15 phút' });
+    const u = phone && await q1('SELECT * FROM users WHERE phone=?', phone);
+    if (!u || !u.pass || !(await checkPw(password, u.pass))) { fail(key); return res.status(400).json({ error: 'Sai số điện thoại hoặc mật khẩu' }); }
+    tries.delete(key); await issue(u, res);
   }));
   app.get('/api/me', auth, wrap(async (req, res) => res.json(pub(await q1('SELECT * FROM users WHERE id=?', req.uid)))));
   app.put('/api/me', auth, wrap(async (req, res) => {

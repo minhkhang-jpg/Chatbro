@@ -59,21 +59,19 @@ const initials=n=>(n||'?').trim().split(/\s+/).slice(-2).map(w=>w[0]).join('').t
 const hhmm=t=>{const d=new Date(t),n=new Date(),p=x=>('0'+x).slice(-2);return d.toDateString()===n.toDateString()?p(d.getHours())+':'+p(d.getMinutes()):p(d.getDate())+'/'+p(d.getMonth()+1)};
 function logout(silent){try{if(!silent&&S.token)api('/api/logout',{body:{}}).catch(()=>{})}catch(e){}localStorage.removeItem('tok');S.token=null;S.ws&&S.ws.close();S.me=null;loginUI()}
 
-// ---------- Đăng nhập
-function loginUI(){
-  app.textContent='';let phone='';
-  const err=E('div',{class:'err'}),inp=E('input',{type:'tel',placeholder:'Số điện thoại, ví dụ 0912345678',autocomplete:'tel'}),
-  go=E('button',{class:'btn'},'Nhận mã xác nhận');
-  go.onclick=async()=>{err.textContent='';go.disabled=true;try{const r=await api('/api/otp',{body:{phone:inp.value}});phone=r.phone;codeUI(phone,r.devCode)}catch(e){err.textContent=e.message}go.disabled=false};
-  app.append(E('div',{class:'center'},E('div',{style:'font-size:56px'},'💬'),E('h1',{},'Trò chuyện'),E('div',{class:'sub'},'Nhập số điện thoại để đăng nhập hoặc tạo tài khoản.'),inp,err,go))}
-function codeUI(phone,dev){
-  app.textContent='';
-  const err=E('div',{class:'err'}),code=E('input',{inputmode:'numeric',maxlength:6,placeholder:'Mã 6 số',autocomplete:'one-time-code'}),
-  name=E('input',{placeholder:'Tên của bạn (nếu là lần đầu)',maxlength:40}),go=E('button',{class:'btn'},'Đăng nhập'),back=E('button',{class:'btn s'},'Đổi số');
-  back.onclick=loginUI;
-  go.onclick=async()=>{err.textContent='';go.disabled=true;try{const r=await api('/api/verify',{body:{phone,code:code.value,name:name.value}});S.token=r.token;localStorage.setItem('tok',r.token);S.me=r.user;
-    if(r.isNew&&!name.value.trim()){nameUI()}else boot()}catch(e){err.textContent=e.message;go.disabled=false}};
-  app.append(E('div',{class:'center'},E('h1',{},'Nhập mã'),E('div',{class:'sub'},'Mã đã gửi tới +'+phone+(dev?' (chế độ thử: '+dev+')':'')),code,name,err,go,back))}
+// ---------- Đăng nhập / đăng ký bằng số điện thoại + mật khẩu
+function loginUI(mode){
+  if(mode!=='register')mode='login';app.textContent='';
+  const login=mode==='login';
+  const err=E('div',{class:'err'}),ph=E('input',{type:'tel',placeholder:'Số điện thoại, ví dụ 0912345678',autocomplete:'tel'}),
+  name=E('input',{placeholder:'Tên của bạn',maxlength:40,class:login?'hide':''}),
+  pw=E('input',{type:'password',placeholder:login?'Mật khẩu':'Tạo mật khẩu (từ 6 ký tự)',autocomplete:login?'current-password':'new-password'}),
+  go=E('button',{class:'btn'},login?'Đăng nhập':'Tạo tài khoản'),
+  sw=E('button',{class:'btn s'},login?'Chưa có tài khoản? Đăng ký':'Đã có tài khoản? Đăng nhập');
+  sw.onclick=()=>loginUI(login?'register':'login');
+  go.onclick=async()=>{err.textContent='';go.disabled=true;try{const r=await api(login?'/api/login':'/api/register',{body:{phone:ph.value,password:pw.value,name:name.value}});S.token=r.token;localStorage.setItem('tok',r.token);S.me=r.user;boot()}catch(e){err.textContent=e.message;go.disabled=false}};
+  pw.onkeydown=e=>{if(e.key==='Enter')go.click()};
+  app.append(E('div',{class:'center'},E('div',{style:'font-size:56px'},'💬'),E('h1',{},'Trò chuyện'),E('div',{class:'sub'},login?'Đăng nhập bằng số điện thoại và mật khẩu.':'Tạo tài khoản mới.'),ph,name,pw,err,go,sw))}
 function nameUI(){
   app.textContent='';const n=E('input',{placeholder:'Tên hiển thị',maxlength:40}),err=E('div',{class:'err'}),go=E('button',{class:'btn'},'Tiếp tục');
   go.onclick=async()=>{try{S.me=await api('/api/me',{method:'PUT',body:{name:n.value}});boot()}catch(e){err.textContent=e.message}};
