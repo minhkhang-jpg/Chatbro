@@ -1,0 +1,2592 @@
+
+// TRÒ CHUYỆN - SERVER
+// MinhKhang-ChatBot: chatbot lệnh cố định, không cần AI/API Key.
+// Giữ đăng nhập, chat cá nhân/nhóm, ảnh, video, avatar,
+// biệt danh, ghi chú 24h, trả lời, hình nền, WebRTC,
+// thu hồi tin nhắn, Web Push và dữ liệu cũ.
+
+const express = require('express');
+const http = require('http');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const { WebSocketServer } = require('ws');
+const webpush = require('web-push');
+
+const PORT = process.env.PORT || 3000;
+const DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
+const REMOTE = !!process.env.TURSO_DATABASE_URL;
+
+let db;
+
+if (REMOTE) {
+  const { createClient } = require('@libsql/client/web');
+  db = createClient({
+    url: process.env.TURSO_DATABASE_URL.replace(/^libsql:/, 'https:'),
+    authToken: process.env.TURSO_AUTH_TOKEN
+  });
+} else {
+  fs.mkdirSync(DATA, { recursive: true });
+  const { createClient } = require('@libsql/client');
+  db = createClient({ url: 'file:' + path.join(DATA, 'chat.db') });
+}
+
+const plain = r => r.rows.map(row =>
+  Object.fromEntries(r.columns.map((c, i) => [c, row[i]]))
+);
+
+const q = async (sql, ...args) =>
+  plain(await db.execute({ sql, args }));
+
+const q1 = async (sql, ...args) =>
+  (await q(sql, ...args))[0];
+
+const run = async (sql, ...args) =>
+  db.execute({ sql, args });
+
+const sha = s =>
+  crypto.createHash('sha256').update(s).digest('hex');
+
+const rnd = n => crypto.randomBytes(n).toString('hex');
+
+const scrypt = (password, salt) =>
+  new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, 32, (err, key) =>
+      err ? reject(err) : resolve(key)
+    );
+  });
+
+async function hashPw(password) {
+  const salt = crypto.randomBytes(16);
+  const key = await scrypt(password, salt);
+  return salt.toString('hex') + ':' + key.toString('hex');
+}
+
+async function checkPw(password, stored) {
+  try {
+    const [salt, hash] = stored.split(':');
+    const key = await scrypt(password, Buffer.from(salt, 'hex'));
+    return crypto.timingSafeEqual(key, Buffer.from(hash, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
+function normPhone(phone) {
+  let p = String(phone || '').replace(/[^\d+]/g, '');
+
+  if (p.startsWith('+')) p = p.slice(1);
+  else if (p.startsWith('0')) p = '84' + p.slice(1);
+
+  return /^\d{9,15}$/.test(p) ? p : null;
+}
+
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '100kb' }));
+
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/ws' });
+
+const clients = new Map();
+
+let BOT_ID = null;
+let BANK_ID = null;
+const rounds = new Map();
+const BOT_NAME = 'MinhKhang-ChatBot';
+
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS users(
+    id INTEGER PRIMARY KEY,
+    phone TEXT UNIQUE,
+    name TEXT,
+    created INTEGER,
+    pass TEXT,
+    email TEXT
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS sessions(
+    hash TEXT PRIMARY KEY,
+    user_id INTEGER,
+    created INTEGER
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS convs(
+    id INTEGER PRIMARY KEY,
+    type TEXT,
+    title TEXT,
+    dm_key TEXT UNIQUE,
+    created_by INTEGER,
+    created INTEGER
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS members(
+    conv_id INTEGER,
+    user_id INTEGER,
+    last_read INTEGER DEFAULT 0,
+    PRIMARY KEY(conv_id,user_id)
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS messages(
+    id INTEGER PRIMARY KEY,
+    conv_id INTEGER,
+    sender_id INTEGER,
+    text TEXT,
+    image TEXT,
+    created INTEGER
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS push(
+    endpoint TEXT PRIMARY KEY,
+    user_id INTEGER,
+    sub TEXT
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS uploads(
+    name TEXT PRIMARY KEY,
+    type TEXT,
+    data BLOB,
+    created INTEGER
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS kv(
+    k TEXT PRIMARY KEY,
+    v TEXT
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS resets(
+    phone TEXT PRIMARY KEY,
+    hash TEXT,
+    exp INTEGER,
+    tries INTEGER DEFAULT 0,
+    sent INTEGER
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS conv_nicknames(
+    conv_id INTEGER,
+    owner_id INTEGER,
+    setter_id INTEGER,
+    nickname TEXT,
+    PRIMARY KEY(conv_id,owner_id,setter_id)
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS user_notes(
+    user_id INTEGER PRIMARY KEY,
+    note TEXT,
+    updated INTEGER,
+    expires INTEGER
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS conv_settings(
+    conv_id INTEGER,
+    user_id INTEGER,
+    bg_color TEXT,
+    bg_image TEXT,
+    PRIMARY KEY(conv_id,user_id)
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS bot_rules(
+    conv_id INTEGER PRIMARY KEY,
+    rules TEXT
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS bot_bad_words(
+    conv_id INTEGER,
+    word TEXT,
+    PRIMARY KEY(conv_id,word)
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS bot_violations(
+    conv_id INTEGER,
+    user_id INTEGER,
+    count INTEGER DEFAULT 0,
+    PRIMARY KEY(conv_id,user_id)
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS bot_reminders(
+    id INTEGER PRIMARY KEY,
+    conv_id INTEGER,
+    user_id INTEGER,
+    due INTEGER,
+    content TEXT,
+    done INTEGER DEFAULT 0
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS bot_polls(
+    id INTEGER PRIMARY KEY,
+    conv_id INTEGER,
+    creator_id INTEGER,
+    question TEXT,
+    options TEXT,
+    created INTEGER,
+    expires INTEGER
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS bot_votes(
+    poll_id INTEGER,
+    user_id INTEGER,
+    option_index INTEGER,
+    PRIMARY KEY(poll_id,user_id)
+  )`
+];
+
+async function isMember(conv, user) {
+  return !!(await q1(
+    'SELECT 1 FROM members WHERE conv_id=? AND user_id=?',
+    conv,
+    user
+  ));
+}
+
+function sendUser(uid, payload) {
+  (clients.get(uid) || []).forEach(ws => {
+    if (ws.readyState === 1) {
+      ws.send(JSON.stringify(payload));
+    }
+  });
+}
+
+function publicUser(user) {
+  if (!user) return null;
+
+  return {
+    id: user.id,
+    name: user.name,
+    phone: user.phone,
+    avatar: user.avatar || null
+  };
+}
+
+function auth(req, res, next) {
+  const token = (req.get('Authorization') || '')
+    .replace('Bearer ', '');
+
+  if (!token) {
+    return res.status(401).json({ error: 'Chưa đăng nhập' });
+  }
+
+  q1(
+    'SELECT user_id FROM sessions WHERE hash=?',
+    sha(token)
+  ).then(session => {
+    if (!session) {
+      return res.status(401).json({ error: 'Phiên đăng nhập hết hạn' });
+    }
+
+    req.uid = session.user_id;
+    next();
+  }).catch(err => {
+    console.error(err);
+    res.status(500).json({ error: 'Lỗi máy chủ' });
+  });
+}
+
+const asyncRoute = fn => (req, res) => {
+  Promise.resolve(fn(req, res)).catch(err => {
+    console.error(err);
+
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Lỗi máy chủ' });
+    }
+  });
+};
+
+// Tạo DM riêng giữa người dùng và bot.
+async function ensureBotDM(userId) {
+  if (!BOT_ID || Number(userId) === Number(BOT_ID)) return;
+
+  const key = [Number(userId), Number(BOT_ID)]
+    .sort((a, b) => a - b)
+    .join('-');
+
+  let conv = await q1(
+    'SELECT id FROM convs WHERE dm_key=?',
+    key
+  );
+
+  if (!conv) {
+    await run(
+      `INSERT OR IGNORE INTO convs
+       (type,dm_key,created_by,created)
+       VALUES('dm',?,?,?)`,
+      key,
+      BOT_ID,
+      Date.now()
+    );
+
+    conv = await q1(
+      'SELECT id FROM convs WHERE dm_key=?',
+      key
+    );
+  }
+
+  if (!conv) return;
+
+  await run(
+    'INSERT OR IGNORE INTO members(conv_id,user_id) VALUES(?,?)',
+    conv.id,
+    userId
+  );
+
+  await run(
+    'INSERT OR IGNORE INTO members(conv_id,user_id) VALUES(?,?)',
+    conv.id,
+    BOT_ID
+  );
+}
+
+// Khởi tạo bot và giữ nguyên ID bot cũ.
+async function setupBot() {
+  const saved = await q1(
+    "SELECT v FROM kv WHERE k='bot_user_id'"
+  );
+
+  if (saved) {
+    const existing = await q1(
+      'SELECT id FROM users WHERE id=?',
+      Number(saved.v)
+    );
+
+    if (existing) BOT_ID = Number(existing.id);
+  }
+
+  if (!BOT_ID) {
+    const existing = await q1(
+      `SELECT id FROM users
+       WHERE phone IS NULL
+       AND name IN ('Trợ lý AI','MinhKhang-ChatBot')
+       ORDER BY id LIMIT 1`
+    );
+
+    if (existing) {
+      BOT_ID = Number(existing.id);
+    } else {
+      const result = await run(
+        `INSERT INTO users(phone,name,created,pass,email)
+         VALUES(NULL,?,?,NULL,NULL)`,
+        BOT_NAME,
+        Date.now()
+      );
+
+      BOT_ID = Number(result.lastInsertRowid);
+    }
+
+    await run(
+      "INSERT OR REPLACE INTO kv(k,v) VALUES('bot_user_id',?)",
+      String(BOT_ID)
+    );
+  }
+
+  await run(
+    'UPDATE users SET name=? WHERE id=?',
+    BOT_NAME,
+    BOT_ID
+  );
+
+  await run(`CREATE TABLE IF NOT EXISTS wallets(
+    user_id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)`);
+
+  const bank = await q1("SELECT v FROM kv WHERE k='bank_user_id'");
+  if (bank) BANK_ID = Number(bank.v);
+  else {
+    const made = await run(
+      `INSERT INTO users(phone,name,created,pass,email)
+       VALUES(NULL,'MikaBank',?,NULL,NULL)`, Date.now());
+    BANK_ID = Number(made.lastInsertRowid);
+    await run("INSERT OR REPLACE INTO kv(k,v) VALUES('bank_user_id',?)", String(BANK_ID));
+  }
+
+  const groups = await q(
+    "SELECT id FROM convs WHERE type='group'"
+  );
+
+  for (const g of groups) {
+    await run('INSERT OR IGNORE INTO members(conv_id,user_id) VALUES(?,?)', g.id, BANK_ID);
+  }
+
+  for (const group of groups) {
+    await run(
+      'INSERT OR IGNORE INTO members(conv_id,user_id) VALUES(?,?)',
+      group.id,
+      BOT_ID
+    );
+  }
+
+  const users = await q(
+    'SELECT id FROM users WHERE id!=?',
+    BOT_ID
+  );
+
+  for (const user of users) {
+    await ensureBotDM(user.id);
+  }
+
+  console.log(`[BOT] Đã khởi tạo ${BOT_NAME}, ID: ${BOT_ID}`);
+}
+
+// Bộ từ mặc định dùng để nhắc nhở lịch sự.
+const BAD_WORDS = [
+  'đồ ngu',
+  'thằng ngu',
+  'con ngu',
+  'óc chó',
+  'đồ chó',
+  'con chó',
+  'chó chết',
+  'đồ khốn',
+  'đồ mất dạy',
+  'đồ vô học',
+  'đm',
+  'đmm',
+  'đcm',
+  'vcl',
+  'vl',
+  'địt',
+  'lồn',
+  'cặc',
+  'đĩ'
+];
+
+function normalizeText(value) {
+  return String(value || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesWord(text, word) {
+  const normalizedText = normalizeText(text);
+  const normalizedWord = normalizeText(word);
+
+  if (!normalizedWord) return false;
+
+  const pattern = escapeRegex(normalizedWord)
+    .replace(/\s+/g, '\\s+');
+
+  return new RegExp(
+    `(^|[^a-z0-9])${pattern}($|[^a-z0-9])`,
+    'i'
+  ).test(normalizedText);
+}
+
+async function findBadWord(cid, text) {
+  for (const word of BAD_WORDS) {
+    if (matchesWord(text, word)) return word;
+  }
+
+  const custom = await q(
+    'SELECT word FROM bot_bad_words WHERE conv_id=?',
+    cid
+  );
+
+  for (const item of custom) {
+    if (matchesWord(text, item.word)) return item.word;
+  }
+
+  return null;
+}
+
+function formatTime(timestamp) {
+  return new Date(timestamp).toLocaleString('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh'
+  });
+}
+
+const QUOTES = [
+  'Thành công bắt đầu từ những việc nhỏ được làm đều đặn.',
+  'Không cần hoàn hảo, chỉ cần tiến bộ hơn hôm qua.',
+  'Tôn trọng người khác cũng là tôn trọng chính mình.',
+  'Kiên trì là cách biến mục tiêu thành kết quả.',
+  'Một lời nói tử tế có thể làm ngày của ai đó tốt hơn.'
+];
+
+function randomItem(items) {
+  return items[Math.floor(Math.random() * items.length)];
+}
+
+async function isGroupAdmin(cid, uid) {
+  const conv = await q1(
+    'SELECT created_by FROM convs WHERE id=? AND type=?',
+    cid,
+    'group'
+  );
+
+  if (!conv) return false;
+  if (Number(conv.created_by) === Number(uid)) return true;
+  return !!(await q1('SELECT 1 AS x FROM conv_admins WHERE conv_id=? AND user_id=?', cid, uid));
+}
+
+async function getGroupRules(cid) {
+  const row = await q1(
+    'SELECT rules FROM bot_rules WHERE conv_id=?',
+    cid
+  );
+
+  return row?.rules || 'Chưa thiết lập nội quy cho nhóm.';
+}
+
+async function getPollText(pollId) {
+  const poll = await q1(
+    'SELECT * FROM bot_polls WHERE id=?',
+    pollId
+  );
+
+  if (!poll) return 'Không tìm thấy bình chọn.';
+
+  const options = JSON.parse(poll.options);
+  const votes = await q(
+    `SELECT option_index,COUNT(*) AS total
+     FROM bot_votes WHERE poll_id=?
+     GROUP BY option_index`,
+    pollId
+  );
+
+  const totals = {};
+  let sum = 0;
+
+  for (const vote of votes) {
+    totals[vote.option_index] = Number(vote.total);
+    sum += Number(vote.total);
+  }
+
+  let output = `📊 ${poll.question}\nMã bình chọn: ${poll.id}\n\n`;
+
+  options.forEach((option, index) => {
+    output += `${index + 1}. ${option} — ${totals[index] || 0} phiếu\n`;
+  });
+
+  output += `\nTổng số lượt bình chọn: ${sum}`;
+  output += `\nDùng /vote ${poll.id} số_thứ_tự để bình chọn.`;
+
+  if (poll.expires && poll.expires <= Date.now()) {
+    output += '\nBình chọn đã kết thúc.';
+  }
+
+  return output;
+}
+
+async function botSend(cid, text, from = BOT_ID) {
+  let content = String(text || '').trim().slice(0, 4000);
+
+  if (!content || !BOT_ID) return;
+
+  // Trong chat 1-1 giữa hai người, đánh dấu rõ tin của bot.
+  const target = await q1('SELECT type FROM convs WHERE id=?', cid);
+  if (target?.type === 'dm' && !(await isMember(cid, BOT_ID))) {
+    content = (from === BANK_ID ? '🏦 MikaBank: ' : '🤖 ') + content;
+  }
+
+  const result = await run(
+    `INSERT INTO messages
+     (conv_id,sender_id,text,image,created,video,reply_to,recalled)
+     VALUES(?,?,?,NULL,?,NULL,NULL,0)`,
+    cid,
+    from,
+    content,
+    Date.now()
+  );
+
+  const id = Number(result.lastInsertRowid);
+
+  const row = await q1(
+    `${messageSelect} WHERE m.id=?`,
+    id
+  );
+
+  const message = messageView(row);
+
+  const conv = await q1(
+    'SELECT * FROM convs WHERE id=?',
+    cid
+  );
+
+  if (!conv) return;
+
+  const members = await q(
+    'SELECT user_id FROM members WHERE conv_id=?',
+    cid
+  );
+
+  for (const member of members) {
+    sendUser(member.user_id, {
+      type: 'message',
+      msg: message
+    });
+
+    if (Number(member.user_id) !== Number(BOT_ID)) {
+      globalThis.pushTo?.(member.user_id, {
+        title: from === BANK_ID ? 'MikaBank' : BOT_NAME,
+        body: content.slice(0, 120),
+        conv: cid
+      }).catch(err => console.error('[BOT PUSH]', err));
+    }
+  }
+}
+
+// Xử lý các lệnh của bot.
+// Xu ảo: chỉ để chơi trong ứng dụng, không nạp và không đổi ra tiền thật.
+async function balanceOf(uid) {
+  await run('INSERT OR IGNORE INTO wallets(user_id,balance) VALUES(?,10000)', uid);
+  const row = await q1('SELECT balance FROM wallets WHERE user_id=?', uid);
+  return Number(row.balance);
+}
+
+// Trừ xu; trả về false nếu không đủ số dư.
+async function takeCoins(uid, amount) {
+  const r = await run(
+    'UPDATE wallets SET balance=balance-? WHERE user_id=? AND balance>=?',
+    amount, uid, amount);
+  return Number(r.rowsAffected) === 1;
+}
+
+const addCoins = (uid, amount) =>
+  run('UPDATE wallets SET balance=balance+? WHERE user_id=?', amount, uid);
+
+async function bankCommand(cid, uid, name, command, args) {
+  const say = text => botSend(cid, text, BANK_ID);
+  const balance = await balanceOf(uid);
+
+  if (command === 'sodu') {
+    const me = await q1('SELECT phone FROM users WHERE id=?', uid);
+    return say(`${name}\nSố tài khoản: ${me.phone}\nSố dư: ${balance} xu`);
+  }
+
+  if (command === 'ck') {
+    const m = args.match(/^(\+?\d{9,15})\s+(\d{1,9})$/);
+    if (!m || Number(m[2]) < 1) return say('Cú pháp: /ck số_điện_thoại số_xu');
+    const found = await q('SELECT id,name FROM users WHERE phone LIKE ?', '%' + m[1].slice(-9));
+    if (found.length !== 1) return say('Không tìm thấy tài khoản này.');
+    const to = Number(found[0].id);
+    const amount = Number(m[2]);
+    if (to === uid) return say('Không thể chuyển cho chính mình.');
+    await balanceOf(to);
+    if (!(await takeCoins(uid, amount))) return say(`Số dư không đủ (còn ${balance} xu).`);
+    await addCoins(to, amount);
+    return say(`✅ ${name} đã chuyển ${amount} xu cho ${found[0].name}.`);
+  }
+
+  if (command === 'tiuxai') {
+    if (rounds.has(cid)) return say('Đang có một ván, hãy đặt /t số_xu hoặc /x số_xu.');
+    const bets = new Map();
+    rounds.set(cid, bets);
+    await say('🎲 Mở ván mới! Gõ /t số_xu hoặc /x số_xu trong 30 giây.');
+    setTimeout(async () => {
+      try {
+        rounds.delete(cid);
+        const result = Math.random() < 0.5 ? 'T' : 'X';
+        const lines = [];
+        const valid = [];
+        for (const [id, bet] of bets) {
+          if ((await balanceOf(id)) >= bet.amount) valid.push({ id, ...bet });
+          else lines.push(`${bet.name}: không đủ xu, hủy cược`);
+        }
+        const winners = valid.filter(v => v.side === result);
+        const losers = valid.filter(v => v.side !== result);
+        const sum = list => list.reduce((n, v) => n + v.amount, 0);
+
+        // Chia số xu khớp cược theo tỉ lệ đặt, không tạo thêm và không làm mất xu.
+        const split = (list, total) => {
+          const all = sum(list);
+          const parts = list.map(v => Math.floor(v.amount * total / all));
+          let left = total - parts.reduce((n, p) => n + p, 0);
+          return parts.map(p => (left-- > 0 ? p + 1 : p));
+        };
+
+        const matched = Math.min(sum(winners), sum(losers));
+        let pot = 0;
+        if (matched > 0) {
+          const loss = split(losers, matched);
+          for (let i = 0; i < losers.length; i++) {
+            if (loss[i] && await takeCoins(losers[i].id, loss[i])) {
+              pot += loss[i];
+              lines.push(`${losers[i].name}: thua -${loss[i]}`);
+            }
+          }
+          const gain = split(winners, pot);
+          for (let i = 0; i < winners.length; i++) {
+            await addCoins(winners[i].id, gain[i]);
+            lines.push(`${winners[i].name}: thắng +${gain[i]}`);
+          }
+        }
+        if (!matched) lines.push('Chưa đủ người ở cả hai cửa, không ai bị trừ xu.');
+        await say(`Kết quả: ${result}\n${lines.join('\n')}`);
+      } catch (err) {
+        console.error('[TIUXAI]', err);
+      }
+    }, 30000);
+    return;
+  }
+
+  const bets = rounds.get(cid);
+  if (!bets) return say('Chưa có ván nào. Gõ /tiuxai để mở.');
+  const amount = args ? Number(args) : 100;
+  if (!Number.isInteger(amount) || amount < 1) return say('Số xu không hợp lệ.');
+  if (amount > balance) return say(`Số dư không đủ (còn ${balance} xu).`);
+  bets.set(uid, { name, amount, side: command.toUpperCase() });
+  return say(`${name} chọn ${command.toUpperCase()} với ${amount} xu.`);
+}
+
+async function handleCommand(cid, senderId, content, conv) {
+  const match = content.match(/^\/([a-zA-Z]+)(?:\s+([\s\S]*))?$/);
+  if (!match) return false;
+
+  const command = match[1].toLowerCase();
+  const args = (match[2] || '').trim();
+
+  const user = await q1(
+    'SELECT id,name FROM users WHERE id=?',
+    senderId
+  );
+
+  const reply = text => botSend(cid, text);
+
+  switch (command) {
+    case 'helpmika':
+      await botSend(cid,
+        'DANH SÁCH LỆNH\n' +
+        '/sodu — Xem số dư\n' +
+        '/ck số_điện_thoại số_xu — Chuyển xu\n' +
+        '/tiuxai — Mở ván 30 giây\n' +
+        '/t số_xu — Chọn T\n' +
+        '/x số_xu — Chọn X', BANK_ID);
+      return true;
+
+    case 'sodu':
+    case 'ck':
+    case 'tiuxai':
+    case 't':
+    case 'x':
+      await bankCommand(cid, Number(senderId), user?.name || 'Bạn', command, args);
+      return true;
+
+    case 'help':
+      await reply(
+        `🤖 ${BOT_NAME}\n\n` +
+        'DANH SÁCH LỆNH\n' +
+        '/help — Xem hướng dẫn\n' +
+        '/time — Xem giờ hiện tại\n' +
+        '/date — Xem ngày hôm nay\n' +
+        '/me — Thông tin tài khoản\n' +
+        '/members — Danh sách thành viên\n' +
+        '/count — Tổng số tin nhắn\n' +
+        '/rules — Xem nội quy nhóm\n' +
+        '/setrules nội dung — Đặt nội quy (chủ nhóm)\n' +
+        '/roll — Tung xúc xắc\n' +
+        '/coin — Tung đồng xu\n' +
+        '\n🏦 MikaBank (xu ảo)\n' +
+        '/sodu — Xem số dư\n' +
+        '/ck số_điện_thoại số_xu — Chuyển xu\n' +
+        '/tiuxai — Mở ván bình chọn 30 giây\n' +
+        '/t số_xu hoặc /x số_xu — Đặt cửa\n\n' +
+        '/quote — Câu nói ngẫu nhiên\n' +
+        '/poll câu hỏi | lựa chọn 1 | lựa chọn 2 — Tạo bình chọn\n' +
+        '/vote mã số_thứ_tự — Bình chọn\n' +
+        '/pollview mã — Xem kết quả bình chọn\n' +
+        '/remind phút | nội dung — Tạo nhắc lịch\n' +
+        '/badword add từ — Thêm từ cần nhắc (chủ nhóm)\n' +
+        '/badword remove từ — Xóa từ tùy chỉnh (chủ nhóm)\n' +
+        '/weather — Thông tin thời tiết\n' +
+        '/clearhelp — Hướng dẫn quản lý tin nhắn\n\n' +
+        'Các lệnh có thể dùng trong tin nhắn riêng hoặc nhóm. ' +
+        'Lệnh quản trị chỉ chủ nhóm mới sử dụng được.'
+      );
+      return true;
+
+    case 'time':
+      await reply('🕒 Giờ hiện tại: ' + formatTime(Date.now()));
+      return true;
+
+    case 'date':
+      await reply(
+        '📅 Hôm nay: ' +
+        new Date().toLocaleDateString('vi-VN', {
+          timeZone: 'Asia/Ho_Chi_Minh',
+          weekday: 'long',
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric'
+        })
+      );
+      return true;
+
+    case 'me':
+      await reply(
+        `👤 Tài khoản của bạn\nTên: ${user?.name || 'Không rõ'}\nID: ${senderId}`
+      );
+      return true;
+
+    case 'members': {
+      if (conv.type !== 'group') {
+        await reply('Lệnh này chỉ sử dụng được trong nhóm.');
+        return true;
+      }
+
+      const members = await q(
+        `SELECT u.name,u.id FROM members m
+         JOIN users u ON u.id=m.user_id
+         WHERE m.conv_id=? ORDER BY u.name`,
+        cid
+      );
+
+      await reply(
+        `👥 Thành viên nhóm (${members.length})\n` +
+        members.map((m, i) =>
+          `${i + 1}. ${m.name}${Number(m.id) === Number(BOT_ID) ? ' 🤖' : ''}`
+        ).join('\n')
+      );
+      return true;
+    }
+
+    case 'count': {
+      const row = await q1(
+        'SELECT COUNT(*) AS total FROM messages WHERE conv_id=?',
+        cid
+      );
+
+      await reply(`💬 Cuộc trò chuyện này có ${row?.total || 0} tin nhắn.`);
+      return true;
+    }
+
+    case 'rules':
+      if (conv.type !== 'group') {
+        await reply('Lệnh nội quy chỉ dùng trong nhóm.');
+      } else {
+        await reply('📜 NỘI QUY NHÓM\n' + await getGroupRules(cid));
+      }
+      return true;
+
+    case 'setrules':
+      if (conv.type !== 'group') {
+        await reply('Lệnh này chỉ dùng trong nhóm.');
+        return true;
+      }
+
+      if (!(await isGroupAdmin(cid, senderId))) {
+        await reply('Bạn không phải chủ nhóm nên không thể thay đổi nội quy.');
+        return true;
+      }
+
+      if (!args) {
+        await reply('Cách dùng: /setrules Nội dung nội quy');
+        return true;
+      }
+
+      await run(
+        'INSERT OR REPLACE INTO bot_rules(conv_id,rules) VALUES(?,?)',
+        cid,
+        args.slice(0, 2000)
+      );
+
+      await reply('✅ Đã cập nhật nội quy nhóm.');
+      return true;
+
+    case 'roll':
+      await reply(`🎲 Bạn tung được số: ${Math.floor(Math.random() * 6) + 1}`);
+      return true;
+
+    case 'coin':
+      await reply('🪙 Kết quả: ' + (Math.random() < 0.5 ? 'Mặt ngửa' : 'Mặt sấp'));
+      return true;
+
+    case 'quote':
+      await reply('💡 ' + randomItem(QUOTES));
+      return true;
+
+    case 'poll': {
+      if (!args) {
+        await reply('Cách dùng: /poll Câu hỏi | Lựa chọn 1 | Lựa chọn 2');
+        return true;
+      }
+
+      const parts = args.split('|').map(x => x.trim()).filter(Boolean);
+
+      if (parts.length < 3 || parts.length > 7) {
+        await reply('Bình chọn cần 1 câu hỏi và từ 2 đến 6 lựa chọn.');
+        return true;
+      }
+
+      const result = await run(
+        `INSERT INTO bot_polls
+         (conv_id,creator_id,question,options,created,expires)
+         VALUES(?,?,?,?,?,?)`,
+        cid,
+        senderId,
+        parts[0].slice(0, 200),
+        JSON.stringify(parts.slice(1).map(x => x.slice(0, 100))),
+        Date.now(),
+        Date.now() + 86400000
+      );
+
+      await reply(
+        '✅ Đã tạo bình chọn.\n' +
+        await getPollText(Number(result.lastInsertRowid))
+      );
+      return true;
+    }
+
+    case 'pollview': {
+      const id = Number(args);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        await reply('Cách dùng: /pollview mã_bình_chọn');
+        return true;
+      }
+
+      const poll = await q1(
+        'SELECT id FROM bot_polls WHERE id=? AND conv_id=?',
+        id,
+        cid
+      );
+
+      await reply(poll ? await getPollText(id) : 'Không tìm thấy bình chọn trong cuộc trò chuyện này.');
+      return true;
+    }
+
+    case 'vote': {
+      const parts = args.split(/\s+/);
+      const pollId = Number(parts[0]);
+      const choice = Number(parts[1]) - 1;
+
+      if (!Number.isSafeInteger(pollId) || !Number.isInteger(choice)) {
+        await reply('Cách dùng: /vote mã_bình_chọn số_thứ_tự');
+        return true;
+      }
+
+      const poll = await q1(
+        'SELECT * FROM bot_polls WHERE id=? AND conv_id=?',
+        pollId,
+        cid
+      );
+
+      if (!poll) {
+        await reply('Không tìm thấy bình chọn.');
+        return true;
+      }
+
+      if (poll.expires <= Date.now()) {
+        await reply('Bình chọn này đã kết thúc.');
+        return true;
+      }
+
+      const options = JSON.parse(poll.options);
+
+      if (choice < 0 || choice >= options.length) {
+        await reply('Số thứ tự lựa chọn không hợp lệ.');
+        return true;
+      }
+
+      await run(
+        `INSERT OR REPLACE INTO bot_votes
+         (poll_id,user_id,option_index) VALUES(?,?,?)`,
+        pollId,
+        senderId,
+        choice
+      );
+
+      await reply('✅ Đã ghi nhận bình chọn của bạn.\n\n' + await getPollText(pollId));
+      return true;
+    }
+
+    case 'remind': {
+      const parts = args.split('|');
+      const minutes = Number((parts[0] || '').trim());
+      const reminder = (parts.slice(1).join('|') || '').trim();
+
+      if (!Number.isFinite(minutes) || minutes < 1 || minutes > 10080 || !reminder) {
+        await reply('Cách dùng: /remind số_phút | Nội dung cần nhắc\nThời gian từ 1 phút đến 7 ngày.');
+        return true;
+      }
+
+      const due = Date.now() + Math.floor(minutes * 60000);
+
+      await run(
+        `INSERT INTO bot_reminders
+         (conv_id,user_id,due,content,done)
+         VALUES(?,?,?,?,0)`,
+        cid,
+        senderId,
+        due,
+        reminder.slice(0, 500)
+      );
+
+      await reply(`⏰ Đã đặt nhắc lịch sau ${minutes} phút.\nNội dung: ${reminder}`);
+      return true;
+    }
+
+    case 'weather':
+      await reply('🌤️ Bot hiện chưa có chức năng tra cứu thời tiết trực tiếp. Bạn hãy kiểm tra ứng dụng thời tiết để xem dự báo mới nhất.');
+      return true;
+
+    case 'clearhelp':
+      await reply(
+        '🧹 Hướng dẫn quản lý tin nhắn\n' +
+        'Bạn có thể sử dụng chức năng thu hồi tin nhắn có sẵn trong ứng dụng.\n' +
+        'Bot không tự ý xóa tin nhắn hoặc lịch sử trò chuyện.'
+      );
+      return true;
+
+    case 'badword': {
+      if (conv.type !== 'group') {
+        await reply('Lệnh này chỉ dùng trong nhóm.');
+        return true;
+      }
+
+      if (!(await isGroupAdmin(cid, senderId))) {
+        await reply('Chỉ chủ nhóm mới được chỉnh danh sách từ cần nhắc.');
+        return true;
+      }
+
+      const sub = args.match(/^(add|remove)\s+([\s\S]+)$/i);
+
+      if (!sub) {
+        await reply(
+          'Cách dùng:\n/badword add từ_cần_nhắc\n/badword remove từ_cần_nhắc'
+        );
+        return true;
+      }
+
+      const action = sub[1].toLowerCase();
+      const word = sub[2].trim().toLowerCase().slice(0, 60);
+
+      if (!word || word.startsWith('/')) {
+        await reply('Từ cần thêm hoặc xóa không hợp lệ.');
+        return true;
+      }
+
+      if (action === 'add') {
+        await run(
+          'INSERT OR IGNORE INTO bot_bad_words(conv_id,word) VALUES(?,?)',
+          cid,
+          word
+        );
+
+        await reply(`✅ Đã thêm "${word}" vào danh sách nhắc nhở của nhóm.`);
+      } else {
+        await run(
+          'DELETE FROM bot_bad_words WHERE conv_id=? AND word=?',
+          cid,
+          word
+        );
+
+        await reply(`✅ Đã xóa "${word}" khỏi danh sách tùy chỉnh của nhóm.`);
+      }
+
+      return true;
+    }
+
+    default:
+      return false;
+  }
+}
+
+// Nhắc lịch được lưu trong cơ sở dữ liệu nên vẫn còn sau khi khởi động lại.
+async function checkReminders() {
+  const due = await q(
+    `SELECT * FROM bot_reminders
+     WHERE done=0 AND due<=?
+     ORDER BY due LIMIT 30`,
+    Date.now()
+  );
+
+  for (const item of due) {
+    await run(
+      'UPDATE bot_reminders SET done=1 WHERE id=? AND done=0',
+      item.id
+    );
+
+    const user = await q1(
+      'SELECT name FROM users WHERE id=?',
+      item.user_id
+    );
+
+    await botSend(
+      item.conv_id,
+      `⏰ Nhắc lịch cho ${user?.name || 'thành viên'}:\n${item.content}`
+    );
+  }
+}
+
+// Kiểm tra ngôn từ và xử lý lệnh.
+async function handleBotMessage(cid, senderId, text, conv) {
+  if (!BOT_ID || Number(senderId) === Number(BOT_ID)) return;
+  if (!conv) return;
+
+  const content = String(text || '').trim();
+  if (!content) return;
+
+  const isGroup = conv.type === 'group';
+  const isBotDM = conv.type === 'dm' &&
+    await isMember(cid, BOT_ID);
+
+  // Chat 1-1 với bạn bè: bot chỉ trả lời khi gõ lệnh.
+  if (!isGroup && !isBotDM && !content.startsWith('/')) return;
+
+  // Cảnh báo từ ngữ trong nhóm.
+  if (isGroup) {
+    const badWord = await findBadWord(cid, content);
+
+    if (badWord) {
+      await run(
+        `INSERT INTO bot_violations(conv_id,user_id,count)
+         VALUES(?,?,1)
+         ON CONFLICT(conv_id,user_id)
+         DO UPDATE SET count=count+1`,
+        cid,
+        senderId
+      );
+
+      const violation = await q1(
+        'SELECT count FROM bot_violations WHERE conv_id=? AND user_id=?',
+        cid,
+        senderId
+      );
+
+      const count = Number(violation?.count || 1);
+
+      let warning = '⚠️ Nhắc nhở: hãy sử dụng ngôn từ lịch sự và tôn trọng các thành viên nhé.';
+
+      if (count >= 5) {
+        warning = `⚠️ ${count} lần nhắc nhở: bạn hãy chú ý cách sử dụng từ ngữ và tôn trọng mọi người trong nhóm nhé.`;
+      } else if (count >= 3) {
+        warning = '⚠️ Đây là lần nhắc nhở thứ ' + count + '. Mong bạn không tiếp tục sử dụng ngôn từ xúc phạm.';
+      }
+
+      await botSend(cid, warning);
+    }
+  }
+
+  // Hỗ trợ lệnh trong DM và nhóm.
+  // Trong nhóm có thể dùng trực tiếp /help hoặc /time.
+  if (content.startsWith('/')) {
+    await handleCommand(cid, senderId, content, conv);
+  }
+}
+
+// Bảng tin nhắn có thể chứa dữ liệu từ phiên bản cũ.
+const messageSelect = `
+  SELECT m.*,
+    p.text AS reply_text,
+    p.sender_id AS reply_sender,
+    p.image AS reply_image,
+    p.video AS reply_video,
+    p.recalled AS reply_recalled
+  FROM messages m
+  LEFT JOIN messages p ON p.id=m.reply_to
+`;
+
+function messageView(m) {
+  if (!m) return null;
+
+  const recalled = !!m.recalled;
+  const replyRecalled = !!m.reply_recalled;
+
+  return {
+    id: m.id,
+    conv: m.conv_id,
+    sender: m.sender_id,
+    text: recalled ? '' : (m.text || ''),
+    image: recalled ? null : (m.image || null),
+    video: recalled ? null : (m.video || null),
+    recalled,
+    replyTo: m.reply_to || null,
+    reply: m.reply_to ? {
+      id: m.reply_to,
+      text: replyRecalled ? '' : (m.reply_text || ''),
+      sender: m.reply_sender,
+      image: replyRecalled ? null : (m.reply_image || null),
+      video: replyRecalled ? null : (m.reply_video || null),
+      recalled: replyRecalled
+    } : null,
+    created: m.created
+  };
+}
+
+async function main() {
+  await db.batch(
+    SCHEMA.map(sql => ({ sql, args: [] })),
+    'write'
+  );
+
+  // Migrations: giữ nguyên dữ liệu cũ.
+  for (const sql of [
+    'ALTER TABLE users ADD COLUMN avatar TEXT',
+    'ALTER TABLE messages ADD COLUMN video TEXT',
+    'ALTER TABLE messages ADD COLUMN reply_to INTEGER',
+    'ALTER TABLE messages ADD COLUMN recalled INTEGER DEFAULT 0'
+  ]) {
+    try {
+      await db.execute(sql);
+    } catch {}
+  }
+
+  await setupBot();
+
+  // VAPID: giữ khóa thông báo ổn định.
+  let vapid = await q1(
+    "SELECT v FROM kv WHERE k='vapid'"
+  );
+
+  if (!vapid) {
+    await run(
+      "INSERT OR IGNORE INTO kv(k,v) VALUES('vapid',?)",
+      JSON.stringify(webpush.generateVAPIDKeys())
+    );
+
+    vapid = await q1(
+      "SELECT v FROM kv WHERE k='vapid'"
+    );
+  }
+
+  const VAPID = JSON.parse(vapid.v);
+
+  webpush.setVapidDetails(
+    process.env.VAPID_SUBJECT || 'mailto:admin@example.com',
+    VAPID.publicKey,
+    VAPID.privateKey
+  );
+
+  // Static files.
+  app.get('/', (req, res) =>
+    res.sendFile(path.join(__dirname, 'app.html'))
+  );
+
+  app.get('/index.html', (req, res) =>
+    res.sendFile(path.join(__dirname, 'app.html'))
+  );
+
+  app.get('/sw.js', (req, res) => {
+    res.set('Service-Worker-Allowed', '/');
+    res.set('Cache-Control', 'no-cache');
+    res.sendFile(path.join(__dirname, 'sw.js'));
+  });
+
+  app.get('/manifest.webmanifest', (req, res) =>
+    res.sendFile(path.join(__dirname, 'manifest.webmanifest'))
+  );
+
+  app.get('/icon-192.png', (req, res) =>
+    res.sendFile(path.join(__dirname, 'icon-192.png'))
+  );
+
+  app.get('/icon-512.png', (req, res) =>
+    res.sendFile(path.join(__dirname, 'icon-512.png'))
+  );
+
+  // Upload ảnh và video.
+  // Ảnh tối đa 4MB, video tối đa 200MB mỗi tệp.
+  const uploadTypes = {
+    'image/jpeg': ['jpg', 4 * 1024 * 1024],
+    'image/png': ['png', 4 * 1024 * 1024],
+    'image/webp': ['webp', 4 * 1024 * 1024],
+    'image/gif': ['gif', 4 * 1024 * 1024],
+    'video/mp4': ['mp4', 200 * 1024 * 1024],
+    'video/webm': ['webm', 200 * 1024 * 1024],
+    'video/quicktime': ['mov', 200 * 1024 * 1024]
+  };
+
+  app.post(
+    '/api/upload',
+    auth,
+    express.raw({
+      type: Object.keys(uploadTypes),
+      limit: '205mb'
+    }),
+    asyncRoute(async (req, res) => {
+      const type = req.get('Content-Type')?.split(';')[0];
+      const config = uploadTypes[type];
+
+      if (!config || !Buffer.isBuffer(req.body)) {
+        return res.status(400).json({
+          error: 'Định dạng tệp không hợp lệ'
+        });
+      }
+
+      if (!req.body.length || req.body.length > config[1]) {
+        return res.status(400).json({
+          error: 'Dung lượng tệp vượt giới hạn'
+        });
+      }
+
+      const filename = rnd(16) + '.' + config[0];
+
+      await run(
+        `INSERT INTO uploads(name,type,data,created)
+         VALUES(?,?,?,?)`,
+        filename,
+        type,
+        req.body,
+        Date.now()
+      );
+
+      res.json({
+        url: '/uploads/' + filename,
+        type
+      });
+    })
+  );
+
+  app.get('/uploads/:name', asyncRoute(async (req, res) => {
+    if (!/^[a-f0-9]{32}\.(jpg|png|webp|gif|mp4|webm|mov)$/.test(req.params.name)) {
+      return res.sendStatus(404);
+    }
+
+    const file = await q1(
+      'SELECT type,data FROM uploads WHERE name=?',
+      req.params.name
+    );
+
+    if (!file) return res.sendStatus(404);
+
+    res.set({
+      'Content-Type': file.type,
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'public, max-age=31536000, immutable'
+    });
+
+    res.send(Buffer.from(file.data));
+  }));
+
+  // Đăng ký.
+  app.post('/api/register', asyncRoute(async (req, res) => {
+    const phone = normPhone(req.body.phone);
+    const password = String(req.body.password || '');
+    const name = String(req.body.name || '').trim();
+    const email = String(req.body.email || '').trim().toLowerCase();
+
+    if (!phone || !name || password.length < 6) {
+      return res.status(400).json({
+        error: 'Thông tin đăng ký không hợp lệ'
+      });
+    }
+
+    if (await q1('SELECT id FROM users WHERE phone=?', phone)) {
+      return res.status(409).json({
+        error: 'Số điện thoại đã được đăng ký'
+      });
+    }
+
+    const passwordHash = await hashPw(password);
+
+    await run(
+      `INSERT INTO users(phone,name,pass,email,created)
+       VALUES(?,?,?,?,?)`,
+      phone,
+      name.slice(0, 40),
+      passwordHash,
+      email,
+      Date.now()
+    );
+
+    const user = await q1(
+      'SELECT * FROM users WHERE phone=?',
+      phone
+    );
+
+    await ensureBotDM(user.id);
+
+    const token = rnd(32);
+
+    await run(
+      'INSERT INTO sessions(hash,user_id,created) VALUES(?,?,?)',
+      sha(token),
+      user.id,
+      Date.now()
+    );
+
+    res.json({
+      token,
+      user: publicUser(user)
+    });
+  }));
+
+  // Đăng nhập.
+  app.post('/api/login', asyncRoute(async (req, res) => {
+    const phone = normPhone(req.body.phone);
+    const password = String(req.body.password || '');
+
+    const user = phone && await q1(
+      'SELECT * FROM users WHERE phone=?',
+      phone
+    );
+
+    if (!user || !user.pass || !(await checkPw(password, user.pass))) {
+      return res.status(400).json({
+        error: 'Sai số điện thoại hoặc mật khẩu'
+      });
+    }
+
+    await ensureBotDM(user.id);
+
+    const token = rnd(32);
+
+    await run(
+      'INSERT INTO sessions(hash,user_id,created) VALUES(?,?,?)',
+      sha(token),
+      user.id,
+      Date.now()
+    );
+
+    res.json({
+      token,
+      user: publicUser(user)
+    });
+  }));
+
+  // Thông tin cá nhân.
+  app.get('/api/me', auth, asyncRoute(async (req, res) => {
+    const user = await q1(
+      'SELECT * FROM users WHERE id=?',
+      req.uid
+    );
+
+    res.json({
+      ...publicUser(user),
+      email: user.email || ''
+    });
+  }));
+
+  app.put('/api/me', auth, asyncRoute(async (req, res) => {
+    const name = String(req.body.name || '').trim().slice(0, 40);
+
+    if (!name) {
+      return res.status(400).json({
+        error: 'Tên không được để trống'
+      });
+    }
+
+    await run(
+      'UPDATE users SET name=? WHERE id=?',
+      name,
+      req.uid
+    );
+
+    res.json({ ok: true });
+  }));
+
+  // Avatar.
+  app.put('/api/me/avatar', auth, asyncRoute(async (req, res) => {
+    const avatar = String(req.body.avatar || '');
+
+    if (!/^\/uploads\/[a-f0-9]{32}\.(jpg|png|webp|gif)$/.test(avatar)) {
+      return res.status(400).json({
+        error: 'Ảnh đại diện không hợp lệ'
+      });
+    }
+
+    await run(
+      'UPDATE users SET avatar=? WHERE id=?',
+      avatar,
+      req.uid
+    );
+
+    res.json({ ok: true, avatar });
+  }));
+
+  // Đăng xuất.
+  app.post('/api/logout', auth, asyncRoute(async (req, res) => {
+    const token = (req.get('Authorization') || '').replace('Bearer ', '');
+
+    await run(
+      'DELETE FROM sessions WHERE hash=?',
+      sha(token)
+    );
+
+    res.json({ ok: true });
+  }));
+
+  // Ghi chú 24 giờ.
+  app.get('/api/notes', auth, asyncRoute(async (req, res) => {
+    await run(
+      'DELETE FROM user_notes WHERE expires<=?',
+      Date.now()
+    );
+
+    const notes = await q(
+      `SELECT n.user_id,n.note,n.updated,n.expires,u.name,u.avatar
+       FROM user_notes n
+       JOIN members m ON m.user_id=n.user_id
+       JOIN members mine ON mine.conv_id=m.conv_id
+       JOIN users u ON u.id=n.user_id
+       WHERE mine.user_id=? AND n.expires>?`,
+      req.uid,
+      Date.now()
+    );
+
+    res.json(notes);
+  }));
+
+  app.put('/api/notes', auth, asyncRoute(async (req, res) => {
+    const note = String(req.body.note || '').trim().slice(0, 100);
+
+    if (!note) {
+      await run(
+        'DELETE FROM user_notes WHERE user_id=?',
+        req.uid
+      );
+
+      return res.json({ ok: true });
+    }
+
+    const now = Date.now();
+
+    await run(
+      `INSERT OR REPLACE INTO user_notes
+       (user_id,note,updated,expires)
+       VALUES(?,?,?,?)`,
+      req.uid,
+      note,
+      now,
+      now + 86400000
+    );
+
+    res.json({
+      ok: true,
+      note,
+      updated: now,
+      expires: now + 86400000
+    });
+  }));
+
+  // Tạo cuộc trò chuyện.
+  app.post('/api/convs', auth, asyncRoute(async (req, res) => {
+    const phones = [...new Set(
+      (req.body.phones || []).map(normPhone).filter(Boolean)
+    )];
+
+    const users = await Promise.all(
+      phones.map(phone =>
+        q1('SELECT * FROM users WHERE phone=?', phone)
+      )
+    );
+
+    if (users.some(u => !u)) {
+      return res.status(404).json({
+        error: 'Một số thành viên chưa có tài khoản'
+      });
+    }
+
+    const ids = [...new Set([
+      req.uid,
+      ...users.map(u => u.id)
+    ])];
+
+    if (req.body.type === 'group') {
+      const title = String(req.body.title || '').trim().slice(0, 40);
+
+      if (!title || ids.length < 2) {
+        return res.status(400).json({
+          error: 'Nhóm cần có tên và thành viên'
+        });
+      }
+
+      const r = await run(
+        `INSERT INTO convs(type,title,created_by,created)
+         VALUES('group',?,?,?)`,
+        title,
+        req.uid,
+        Date.now()
+      );
+
+      const cid = Number(r.lastInsertRowid);
+
+      for (const uid of new Set([...ids, BOT_ID, BANK_ID])) {
+        await run(
+          'INSERT OR IGNORE INTO members(conv_id,user_id) VALUES(?,?)',
+          cid,
+          uid
+        );
+      }
+
+      return res.json({ id: cid, type: 'group', title });
+    }
+
+    const other = ids.find(id => id !== req.uid) || req.uid;
+    const key = [req.uid, other].sort((a, b) => a - b).join('-');
+
+    let conv = await q1(
+      'SELECT * FROM convs WHERE dm_key=?',
+      key
+    );
+
+    if (!conv) {
+      const r = await run(
+        `INSERT INTO convs(type,dm_key,created_by,created)
+         VALUES('dm',?,?,?)`,
+        key,
+        req.uid,
+        Date.now()
+      );
+
+      const cid = Number(r.lastInsertRowid);
+
+      for (const uid of new Set([req.uid, other])) {
+        await run(
+          'INSERT INTO members(conv_id,user_id) VALUES(?,?)',
+          cid,
+          uid
+        );
+      }
+
+      conv = await q1(
+        'SELECT * FROM convs WHERE id=?',
+        cid
+      );
+    }
+
+    await run('UPDATE conv_hidden SET hidden=0 WHERE conv_id=? AND user_id=?',
+      conv.id, req.uid);
+
+    res.json(conv);
+  }));
+
+  // Xóa đoạn chat chỉ ở phía người bấm (không xóa tin nhắn trong database).
+  await run(`CREATE TABLE IF NOT EXISTS conv_hidden(
+    conv_id INTEGER, user_id INTEGER, before_id INTEGER, hidden INTEGER,
+    PRIMARY KEY(conv_id,user_id))`);
+
+  app.post('/api/convs/:id/hide', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+    if (!(await isMember(cid, req.uid))) {
+      return res.status(403).json({ error: 'Không có quyền' });
+    }
+    const row = await q1('SELECT MAX(id) AS id FROM messages WHERE conv_id=?', cid);
+    await run('INSERT OR REPLACE INTO conv_hidden VALUES(?,?,?,1)',
+      cid, req.uid, Number(row?.id || 0));
+    res.json({ ok: true });
+  }));
+
+  // Chủ nhóm thêm thành viên.
+  app.post('/api/convs/:id/add', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+    if (!(await isGroupAdmin(cid, req.uid))) {
+      return res.status(403).json({ error: 'Chỉ chủ nhóm mới được thêm thành viên' });
+    }
+    const digits = String(req.body.phone || '').replace(/\D/g, '');
+    const found = digits.length >= 9
+      ? await q('SELECT id FROM users WHERE phone LIKE ?', '%' + digits.slice(-9))
+      : [];
+    if (found.length !== 1) return res.status(404).json({ error: 'Không tìm thấy tài khoản này' });
+    await run('INSERT OR IGNORE INTO members(conv_id,user_id) VALUES(?,?)', cid, found[0].id);
+    for (const m of await q('SELECT user_id FROM members WHERE conv_id=?', cid)) {
+      sendUser(m.user_id, { type: 'conv' });
+    }
+    res.json({ ok: true });
+  }));
+
+  // Thả icon tin nhắn: mỗi người một icon trên mỗi tin, bấm lại để bỏ.
+  await run(`CREATE TABLE IF NOT EXISTS reactions(
+    message_id INTEGER, user_id INTEGER, emoji TEXT,
+    PRIMARY KEY(message_id,user_id))`);
+
+  app.get('/api/convs/:id/reactions', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+    if (!(await isMember(cid, req.uid))) return res.status(403).json({ error: 'Không có quyền' });
+    res.json(await q(
+      `SELECT r.message_id AS mid, r.user_id AS uid, r.emoji
+       FROM reactions r JOIN messages m ON m.id=r.message_id WHERE m.conv_id=?`, cid));
+  }));
+
+  app.post('/api/convs/:id/react', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+    const mid = Number(req.body.messageId);
+    const emoji = String(req.body.emoji || '');
+    if (!(await isMember(cid, req.uid))) return res.status(403).json({ error: 'Không có quyền' });
+    if (!['👍','❤️','😂','😮','😢','😡'].includes(emoji) ||
+        !(await q1('SELECT id FROM messages WHERE id=? AND conv_id=?', mid, cid))) {
+      return res.status(400).json({ error: 'Không hợp lệ' });
+    }
+    const old = await q1('SELECT emoji FROM reactions WHERE message_id=? AND user_id=?', mid, req.uid);
+    if (old?.emoji === emoji) {
+      await run('DELETE FROM reactions WHERE message_id=? AND user_id=?', mid, req.uid);
+    } else {
+      await run('INSERT OR REPLACE INTO reactions VALUES(?,?,?)', mid, req.uid, emoji);
+    }
+    for (const m of await q('SELECT user_id FROM members WHERE conv_id=?', cid)) {
+      sendUser(m.user_id, { type: 'react', conv: cid });
+    }
+    res.json({ ok: true });
+  }));
+
+  // Hình nền dùng chung cho cả đoạn chat.
+  await run('CREATE TABLE IF NOT EXISTS conv_bg(conv_id INTEGER PRIMARY KEY, bg TEXT)');
+
+  app.get('/api/convs/:id/bg', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+    if (!(await isMember(cid, req.uid))) return res.status(403).json({ error: 'Không có quyền' });
+    const row = await q1('SELECT bg FROM conv_bg WHERE conv_id=?', cid);
+    res.json({ bg: row?.bg || '' });
+  }));
+
+  app.put('/api/convs/:id/bg', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+    if (!(await isMember(cid, req.uid))) return res.status(403).json({ error: 'Không có quyền' });
+    const bg = String(req.body.bg || '');
+    // Chỉ nhận màu chuyển sắc hoặc đường dẫn ảnh an toàn.
+    const safe = bg === '' || (bg.length < 500 && !/["'()\\\s;]/.test(bg) && /^(\/|https:\/\/)/.test(bg)) ||
+      /^linear-gradient\(160deg,#[0-9a-f]{6},#[0-9a-f]{6}\)$/.test(bg);
+    if (!safe) return res.status(400).json({ error: 'Hình nền không hợp lệ' });
+    await run('INSERT OR REPLACE INTO conv_bg VALUES(?,?)', cid, bg);
+    for (const m of await q('SELECT user_id FROM members WHERE conv_id=?', cid)) {
+      sendUser(m.user_id, { type: 'bg', conv: cid });
+    }
+    res.json({ ok: true });
+  }));
+
+  await run('CREATE TABLE IF NOT EXISTS conv_admins(conv_id INTEGER, user_id INTEGER, PRIMARY KEY(conv_id,user_id))');
+  await run('CREATE TABLE IF NOT EXISTS blocks(user_id INTEGER, blocked INTEGER, PRIMARY KEY(user_id,blocked))');
+
+  app.get('/api/convs/:id/roles', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+    if (!(await isMember(cid, req.uid))) return res.status(403).json({ error: 'Không có quyền' });
+    const conv = await q1('SELECT created_by FROM convs WHERE id=?', cid);
+    const admins = await q('SELECT user_id AS id FROM conv_admins WHERE conv_id=?', cid);
+    const blocked = await q('SELECT blocked AS id FROM blocks WHERE user_id=?', req.uid);
+    res.json({
+      owner: Number(conv.created_by),
+      admins: admins.map(x => Number(x.id)),
+      blocked: blocked.map(x => Number(x.id))
+    });
+  }));
+
+  // Chỉ trưởng nhóm bổ nhiệm hoặc gỡ quản trị viên.
+  app.post('/api/convs/:id/admin', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+    const uid = Number(req.body.userId);
+    const conv = await q1("SELECT created_by FROM convs WHERE id=? AND type='group'", cid);
+    if (!conv || Number(conv.created_by) !== Number(req.uid)) {
+      return res.status(403).json({ error: 'Chỉ trưởng nhóm mới được phân quyền' });
+    }
+    if (uid === Number(BOT_ID) || uid === BANK_ID || !(await isMember(cid, uid))) {
+      return res.status(400).json({ error: 'Không hợp lệ' });
+    }
+    await run(req.body.on
+      ? 'INSERT OR IGNORE INTO conv_admins VALUES(?,?)'
+      : 'DELETE FROM conv_admins WHERE conv_id=? AND user_id=?', cid, uid);
+    res.json({ ok: true });
+  }));
+
+  app.post('/api/block', auth, asyncRoute(async (req, res) => {
+    const uid = Number(req.body.userId);
+    if (!uid || uid === Number(req.uid)) return res.status(400).json({ error: 'Không hợp lệ' });
+    await run(req.body.on
+      ? 'INSERT OR IGNORE INTO blocks VALUES(?,?)'
+      : 'DELETE FROM blocks WHERE user_id=? AND blocked=?', req.uid, uid);
+    res.json({ ok: true });
+  }));
+
+  // Rời nhóm. Trưởng nhóm rời thì chuyển quyền cho quản trị viên hoặc người khác.
+  app.post('/api/convs/:id/leave', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+    const conv = await q1("SELECT created_by FROM convs WHERE id=? AND type='group'", cid);
+    if (!conv || !(await isMember(cid, req.uid))) return res.status(403).json({ error: 'Không có quyền' });
+    const members = await q('SELECT user_id FROM members WHERE conv_id=?', cid);
+    await run('DELETE FROM members WHERE conv_id=? AND user_id=?', cid, req.uid);
+    await run('DELETE FROM conv_admins WHERE conv_id=? AND user_id=?', cid, req.uid);
+    if (Number(conv.created_by) === Number(req.uid)) {
+      const next = await q1(
+        `SELECT m.user_id AS id FROM members m
+         LEFT JOIN conv_admins a ON a.conv_id=m.conv_id AND a.user_id=m.user_id
+         WHERE m.conv_id=? AND m.user_id NOT IN (?,?)
+         ORDER BY a.user_id IS NULL, m.user_id LIMIT 1`, cid, BOT_ID, BANK_ID);
+      if (next) await run('UPDATE convs SET created_by=? WHERE id=?', next.id, cid);
+    }
+    for (const m of members) sendUser(m.user_id, { type: 'conv' });
+    res.json({ ok: true });
+  }));
+
+  // Chủ nhóm xóa thành viên.
+  app.post('/api/convs/:id/remove', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+    const uid = Number(req.body.userId);
+    if (!(await isGroupAdmin(cid, req.uid))) {
+      return res.status(403).json({ error: 'Chỉ chủ nhóm mới được xóa thành viên' });
+    }
+    if (uid === Number(req.uid) || uid === Number(BOT_ID) || uid === BANK_ID || !(await isMember(cid, uid))) {
+      return res.status(400).json({ error: 'Không thể xóa thành viên này' });
+    }
+    const members = await q('SELECT user_id FROM members WHERE conv_id=?', cid);
+    const group = await q1('SELECT created_by FROM convs WHERE id=?', cid);
+    if (uid === Number(group.created_by) ||
+        (Number(group.created_by) !== Number(req.uid) && await isGroupAdmin(cid, uid))) {
+      return res.status(403).json({ error: 'Chỉ trưởng nhóm mới xóa được quản trị viên' });
+    }
+    await run('DELETE FROM conv_admins WHERE conv_id=? AND user_id=?', cid, uid);
+    await run('DELETE FROM members WHERE conv_id=? AND user_id=?', cid, uid);
+    for (const m of members) sendUser(m.user_id, { type: 'conv' });
+    res.json({ ok: true });
+  }));
+
+  // Danh sách cuộc trò chuyện.
+  app.get('/api/convs', auth, asyncRoute(async (req, res) => {
+    const convs = await q(
+      `SELECT c.* FROM convs c
+       JOIN members m ON m.conv_id=c.id
+       WHERE m.user_id=?`,
+      req.uid
+    );
+
+    const output = [];
+
+    for (const conv of convs) {
+      const members = await q(
+        `SELECT u.id,u.name,u.phone,u.avatar
+         FROM members m JOIN users u ON u.id=m.user_id
+         WHERE m.conv_id=?`,
+        conv.id
+      );
+
+      const hide = await q1(
+        'SELECT * FROM conv_hidden WHERE conv_id=? AND user_id=?',
+        conv.id, req.uid
+      );
+
+      const lastRow = await q1(
+        `${messageSelect}
+         WHERE m.conv_id=? AND m.id>?
+         ORDER BY m.id DESC LIMIT 1`,
+        conv.id,
+        Number(hide?.before_id || 0)
+      );
+
+      if (Number(hide?.hidden) && !lastRow) continue;
+
+      output.push({
+        ...conv,
+        members,
+        last: lastRow ? messageView(lastRow) : null
+      });
+    }
+
+    res.json(output);
+  }));
+
+  // Lấy biệt danh riêng.
+  app.get('/api/convs/:id/nicknames', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+
+    if (!Number.isSafeInteger(cid) || cid <= 0) {
+      return res.status(400).json({
+        error: 'Cuộc trò chuyện không hợp lệ'
+      });
+    }
+
+    if (!(await isMember(cid, req.uid))) {
+      return res.status(403).json({
+        error: 'Không có quyền'
+      });
+    }
+
+    const nicknames = await q(
+      `SELECT owner_id AS userId, nickname
+       FROM conv_nicknames
+       WHERE conv_id=? AND setter_id=?`,
+      cid,
+      req.uid
+    );
+
+    res.json(nicknames);
+  }));
+
+  // Lưu hoặc xóa biệt danh.
+  app.put('/api/convs/:id/nickname', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+    const owner = Number(req.body.userId);
+    const nickname = String(req.body.nickname || '').trim().slice(0, 40);
+
+    if (!Number.isSafeInteger(cid) || cid <= 0 ||
+        !Number.isSafeInteger(owner) || owner <= 0) {
+      return res.status(400).json({
+        error: 'Thông tin biệt danh không hợp lệ'
+      });
+    }
+
+    if (!(await isMember(cid, req.uid)) ||
+        !(await isMember(cid, owner))) {
+      return res.status(403).json({
+        error: 'Không có quyền'
+      });
+    }
+
+    if (owner === req.uid) {
+      return res.status(400).json({
+        error: 'Bạn không thể đặt biệt danh cho chính mình'
+      });
+    }
+
+    if (nickname) {
+      await run(
+        `INSERT OR REPLACE INTO conv_nicknames
+         (conv_id,owner_id,setter_id,nickname)
+         VALUES(?,?,?,?)`,
+        cid,
+        owner,
+        req.uid,
+        nickname
+      );
+    } else {
+      await run(
+        `DELETE FROM conv_nicknames
+         WHERE conv_id=? AND owner_id=? AND setter_id=?`,
+        cid,
+        owner,
+        req.uid
+      );
+    }
+
+    res.json({ ok: true, nickname });
+  }));
+
+  // Hình nền riêng.
+  app.get('/api/convs/:id/settings', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+
+    if (!(await isMember(cid, req.uid))) {
+      return res.status(403).json({ error: 'Không có quyền' });
+    }
+
+    const settings = await q1(
+      `SELECT bg_color,bg_image FROM conv_settings
+       WHERE conv_id=? AND user_id=?`,
+      cid,
+      req.uid
+    );
+
+    res.json(settings || {
+      bg_color: '',
+      bg_image: ''
+    });
+  }));
+
+  app.put('/api/convs/:id/settings', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+
+    if (!(await isMember(cid, req.uid))) {
+      return res.status(403).json({ error: 'Không có quyền' });
+    }
+
+    const color = String(req.body.bgColor || '');
+    const image = String(req.body.bgImage || '');
+
+    if (color && !/^#[0-9a-fA-F]{6}$/.test(color)) {
+      return res.status(400).json({ error: 'Màu nền không hợp lệ' });
+    }
+
+    if (image && !/^\/uploads\/[a-f0-9]{32}\.(jpg|png|webp|gif)$/.test(image)) {
+      return res.status(400).json({ error: 'Ảnh nền không hợp lệ' });
+    }
+
+    await run(
+      `INSERT OR REPLACE INTO conv_settings
+       (conv_id,user_id,bg_color,bg_image)
+       VALUES(?,?,?,?)`,
+      cid,
+      req.uid,
+      color,
+      image
+    );
+
+    res.json({ ok: true });
+  }));
+
+  // Lấy tin nhắn, phân trang 50 tin mỗi lần.
+  app.get('/api/convs/:id/messages', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+
+    if (!Number.isSafeInteger(cid) || cid <= 0) {
+      return res.status(400).json({
+        error: 'Cuộc trò chuyện không hợp lệ'
+      });
+    }
+
+    if (!(await isMember(cid, req.uid))) {
+      return res.status(403).json({ error: 'Không có quyền' });
+    }
+
+    const rawBefore = req.query.before;
+    const before = rawBefore === undefined
+      ? 9007199254740991
+      : Number(rawBefore);
+
+    if (!Number.isSafeInteger(before) || before <= 0) {
+      return res.status(400).json({
+        error: 'Mốc tải tin nhắn không hợp lệ'
+      });
+    }
+
+    const hide = await q1(
+      'SELECT before_id FROM conv_hidden WHERE conv_id=? AND user_id=?',
+      cid, req.uid
+    );
+
+    const messages = await q(
+      `${messageSelect}
+       WHERE m.conv_id=? AND m.id<? AND m.id>?
+       ORDER BY m.id DESC LIMIT 50`,
+      cid,
+      before,
+      Number(hide?.before_id || 0)
+    );
+
+    res.json(messages.reverse().map(messageView));
+  }));
+
+  // Ghim tin nhắn và trạng thái "Đã xem".
+  await run('CREATE TABLE IF NOT EXISTS pins(conv_id INTEGER, message_id INTEGER, PRIMARY KEY(conv_id,message_id))');
+  await run('CREATE TABLE IF NOT EXISTS noread(conv_id INTEGER, user_id INTEGER, PRIMARY KEY(conv_id,user_id))');
+
+  const notifyConv = async (cid, type) => {
+    for (const m of await q('SELECT user_id FROM members WHERE conv_id=?', cid)) {
+      sendUser(m.user_id, { type, conv: cid });
+    }
+  };
+
+  app.get('/api/convs/:id/extra', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+    if (!(await isMember(cid, req.uid))) return res.status(403).json({ error: 'Không có quyền' });
+    const pins = await q(
+      `SELECT m.id, m.text, m.image, m.video FROM pins p JOIN messages m ON m.id=p.message_id
+       WHERE p.conv_id=? AND COALESCE(m.recalled,0)=0
+       AND m.id > COALESCE((SELECT before_id FROM conv_hidden WHERE conv_id=? AND user_id=?),0)
+       ORDER BY m.id DESC`, cid, cid, req.uid);
+    const seen = await q(
+      `SELECT user_id AS uid, last_read AS last FROM members
+       WHERE conv_id=? AND user_id!=?
+       AND user_id NOT IN (SELECT user_id FROM noread WHERE conv_id=?)`, cid, req.uid, cid);
+    const off = await q1('SELECT 1 AS x FROM noread WHERE conv_id=? AND user_id=?', cid, req.uid);
+    res.json({ pins, seen, readOff: !!off });
+  }));
+
+  app.post('/api/convs/:id/pin', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+    const mid = Number(req.body.messageId);
+    if (!(await isMember(cid, req.uid)) ||
+        !(await q1('SELECT id FROM messages WHERE id=? AND conv_id=?', mid, cid))) {
+      return res.status(403).json({ error: 'Không có quyền' });
+    }
+    if (await q1('SELECT 1 AS x FROM pins WHERE conv_id=? AND message_id=?', cid, mid)) {
+      await run('DELETE FROM pins WHERE conv_id=? AND message_id=?', cid, mid);
+    } else {
+      await run('INSERT INTO pins VALUES(?,?)', cid, mid);
+    }
+    await notifyConv(cid, 'extra');
+    res.json({ ok: true });
+  }));
+
+  app.put('/api/convs/:id/readoff', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+    if (!(await isMember(cid, req.uid))) return res.status(403).json({ error: 'Không có quyền' });
+    await run(req.body.off
+      ? 'INSERT OR IGNORE INTO noread VALUES(?,?)'
+      : 'DELETE FROM noread WHERE conv_id=? AND user_id=?', cid, req.uid);
+    await notifyConv(cid, 'extra');
+    res.json({ ok: true });
+  }));
+
+  // Đánh dấu đã đọc.
+  app.post('/api/convs/:id/read', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+
+    if (!(await isMember(cid, req.uid))) {
+      return res.status(403).json({ error: 'Không có quyền' });
+    }
+
+    const latest = await q1(
+      'SELECT MAX(id) AS id FROM messages WHERE conv_id=?',
+      cid
+    );
+
+    await run(
+      'UPDATE members SET last_read=? WHERE conv_id=? AND user_id=?',
+      latest?.id || 0,
+      cid,
+      req.uid
+    );
+
+    await notifyConv(cid, 'extra');
+
+    res.json({ ok: true });
+  }));
+
+  // PUSH: giữ nguyên logic gửi thông báo hiện có.
+  globalThis.pushTo = pushTo;
+  async function pushTo(uid, payload) {
+    const subscriptions = await q(
+      'SELECT * FROM push WHERE user_id=?',
+      uid
+    );
+
+    console.log(
+      `[PUSH] Người nhận ${uid}: ${subscriptions.length} thiết bị`
+    );
+
+    if (!subscriptions.length) {
+      console.log('[PUSH] Người nhận chưa đăng ký thiết bị.');
+      return;
+    }
+
+    for (const s of subscriptions) {
+      try {
+        const subscription = JSON.parse(s.sub);
+
+        if (
+          !subscription.endpoint ||
+          !subscription.keys?.p256dh ||
+          !subscription.keys?.auth
+        ) {
+          console.error('[PUSH] Subscription không hợp lệ:', s.endpoint);
+          await run('DELETE FROM push WHERE endpoint=?', s.endpoint);
+          continue;
+        }
+
+        const result = await webpush.sendNotification(
+          subscription,
+          JSON.stringify(payload),
+          { TTL: 60 * 60 }
+        );
+
+        console.log(
+          '[PUSH] Gửi thành công:',
+          result.statusCode,
+          'Người nhận:',
+          uid
+        );
+
+      } catch (e) {
+        console.error('[PUSH] Gửi thất bại:', {
+          statusCode: e.statusCode,
+          message: e.message,
+          body: e.body
+        });
+
+        if ([404, 410].includes(e.statusCode)) {
+          await run(
+            'DELETE FROM push WHERE endpoint=?',
+            s.endpoint
+          );
+          console.log('[PUSH] Đã xóa subscription hết hạn.');
+        }
+      }
+    }
+  }
+
+  // Gửi tin nhắn.
+  app.post('/api/convs/:id/messages', auth, asyncRoute(async (req, res) => {
+    const cid = Number(req.params.id);
+
+    if (!(await isMember(cid, req.uid))) {
+      return res.status(403).json({ error: 'Không có quyền' });
+    }
+
+    const blockedDM = await q1(
+      `SELECT 1 AS x FROM convs c
+       JOIN members m ON m.conv_id=c.id AND m.user_id!=?
+       JOIN blocks b ON (b.user_id=? AND b.blocked=m.user_id)
+                     OR (b.user_id=m.user_id AND b.blocked=?)
+       WHERE c.id=? AND c.type='dm'`,
+      req.uid, req.uid, req.uid, cid);
+    if (blockedDM) return res.status(403).json({ error: 'Không thể nhắn tin trong đoạn chat này' });
+
+    const text = String(req.body.text || '').trim().slice(0, 4000);
+    const image = String(req.body.image || '');
+    const video = String(req.body.video || '');
+    const replyTo = Number(req.body.replyTo) || null;
+
+    const validImage = /^\/uploads\/[a-f0-9]{32}\.(jpg|png|webp|gif)$/.test(image);
+    const validVideo = /^\/uploads\/[a-f0-9]{32}\.(mp4|webm|mov)$/.test(video);
+
+    if (image && !validImage) {
+      return res.status(400).json({ error: 'Ảnh không hợp lệ' });
+    }
+
+    if (video && !validVideo) {
+      return res.status(400).json({ error: 'Video không hợp lệ' });
+    }
+
+    if (!text && !validImage && !validVideo) {
+      return res.status(400).json({ error: 'Tin nhắn trống' });
+    }
+
+    if (replyTo) {
+      const parent = await q1(
+        'SELECT id FROM messages WHERE id=? AND conv_id=?',
+        replyTo,
+        cid
+      );
+
+      if (!parent) {
+        return res.status(400).json({
+          error: 'Tin nhắn trả lời không hợp lệ'
+        });
+      }
+    }
+
+    const now = Date.now();
+
+    const result = await run(
+      `INSERT INTO messages
+       (conv_id,sender_id,text,image,created,video,reply_to,recalled)
+       VALUES(?,?,?,?,?,?,?,0)`,
+      cid,
+      req.uid,
+      text,
+      validImage ? image : null,
+      now,
+      validVideo ? video : null,
+      replyTo
+    );
+
+    const id = Number(result.lastInsertRowid);
+
+    const message = messageView(
+      await q1(`${messageSelect} WHERE m.id=?`, id)
+    );
+
+    const sender = await q1(
+      'SELECT * FROM users WHERE id=?',
+      req.uid
+    );
+
+    const conv = await q1(
+      'SELECT * FROM convs WHERE id=?',
+      cid
+    );
+
+    const members = await q(
+      'SELECT user_id FROM members WHERE conv_id=?',
+      cid
+    );
+
+    for (const member of members) {
+      sendUser(member.user_id, {
+        type: 'message',
+        msg: message
+      });
+
+      if (Number(member.user_id) !== Number(req.uid) &&
+          Number(member.user_id) !== Number(BOT_ID)) {
+        pushTo(member.user_id, {
+          title: conv.type === 'group'
+            ? `${sender.name} · ${conv.title}`
+            : sender.name,
+          body: text || (validImage ? '📷 Ảnh' : '🎬 Video'),
+          conv: cid
+        }).catch(err => console.error('[PUSH]', err));
+      }
+    }
+
+    res.json(message);
+
+    handleBotMessage(cid, req.uid, text, conv)
+      .catch(err => console.error('[BOT HANDLER]', err));
+  }));
+
+  // Thu hồi tin nhắn cho mọi người.
+  app.post(
+    '/api/convs/:id/messages/:messageId/recall',
+    auth,
+    asyncRoute(async (req, res) => {
+      const cid = Number(req.params.id);
+      const mid = Number(req.params.messageId);
+
+      if (
+        !Number.isSafeInteger(cid) || cid <= 0 ||
+        !Number.isSafeInteger(mid) || mid <= 0
+      ) {
+        return res.status(400).json({
+          error: 'Tin nhắn không hợp lệ'
+        });
+      }
+
+      if (!(await isMember(cid, req.uid))) {
+        return res.status(403).json({
+          error: 'Không có quyền'
+        });
+      }
+
+      const original = await q1(
+        'SELECT * FROM messages WHERE id=? AND conv_id=?',
+        mid,
+        cid
+      );
+
+      if (!original) {
+        return res.status(404).json({
+          error: 'Không tìm thấy tin nhắn'
+        });
+      }
+
+      if (Number(original.sender_id) !== Number(req.uid)) {
+        return res.status(403).json({
+          error: 'Bạn chỉ có thể thu hồi tin nhắn của mình'
+        });
+      }
+
+      if (!original.recalled) {
+        await run(
+          `UPDATE messages
+           SET recalled=1,text='',image=NULL,video=NULL
+           WHERE id=? AND conv_id=? AND sender_id=?`,
+          mid,
+          cid,
+          req.uid
+        );
+      }
+
+      const row = await q1(
+        `${messageSelect} WHERE m.id=?`,
+        mid
+      );
+
+      const message = messageView(row);
+
+      const members = await q(
+        'SELECT user_id FROM members WHERE conv_id=?',
+        cid
+      );
+
+      for (const member of members) {
+        sendUser(member.user_id, {
+          type: 'recall',
+          conv: cid,
+          messageId: mid,
+          msg: message
+        });
+      }
+
+      res.json(message);
+    })
+  );
+
+  // API Web Push.
+  app.get('/api/vapid', (req, res) => {
+    res.json({ key: VAPID.publicKey });
+  });
+
+  app.post('/api/push', auth, asyncRoute(async (req, res) => {
+    const subscription = req.body.subscription;
+
+    if (
+      !subscription?.endpoint ||
+      !subscription?.keys?.p256dh ||
+      !subscription?.keys?.auth
+    ) {
+      return res.status(400).json({
+        error: 'Đăng ký thông báo không hợp lệ'
+      });
+    }
+
+    await run(
+      `INSERT OR REPLACE INTO push(endpoint,user_id,sub)
+       VALUES(?,?,?)`,
+      subscription.endpoint,
+      req.uid,
+      JSON.stringify(subscription)
+    );
+
+    console.log(`[PUSH] Đã đăng ký thiết bị cho tài khoản ${req.uid}`);
+
+    res.json({ ok: true });
+  }));
+
+  app.get('/api/push/status', auth, asyncRoute(async (req, res) => {
+    const devices = await q(
+      'SELECT endpoint FROM push WHERE user_id=?',
+      req.uid
+    );
+
+    res.json({
+      ok: true,
+      devices: devices.length
+    });
+  }));
+
+  // ICE server cho gọi thoại/video.
+  app.get('/api/calls/ice', auth, (req, res) => {
+    const iceServers = [
+      { urls: 'stun:stun.l.google.com:19302' }
+    ];
+
+    if (
+      process.env.TURN_URL &&
+      process.env.TURN_USERNAME &&
+      process.env.TURN_CREDENTIAL
+    ) {
+      iceServers.push({
+        urls: process.env.TURN_URL.split(',').map(x => x.trim()),
+        username: process.env.TURN_USERNAME,
+        credential: process.env.TURN_CREDENTIAL
+      });
+    }
+
+    res.json({
+      iceServers,
+      turnConfigured: iceServers.length > 1
+    });
+  });
+
+  // WebSocket.
+  wss.on('connection', async (ws, req) => {
+    try {
+      const token = new URL(
+        req.url,
+        'http://localhost'
+      ).searchParams.get('token');
+
+      const session = token && await q1(
+        'SELECT user_id FROM sessions WHERE hash=?',
+        sha(token)
+      );
+
+      if (!session) {
+        return ws.close(4401);
+      }
+
+      const uid = session.user_id;
+
+      if (!clients.has(uid)) {
+        clients.set(uid, new Set());
+      }
+
+      clients.get(uid).add(ws);
+
+      ws.isAlive = true;
+
+      ws.on('pong', () => {
+        ws.isAlive = true;
+      });
+
+      ws.on('message', async data => {
+        try {
+          const msg = JSON.parse(data);
+
+          // Đang nhập.
+          if (msg.type === 'typing') {
+            const cid = Number(msg.conv);
+
+            if (!(await isMember(cid, uid))) return;
+
+            const peers = await q(
+              'SELECT user_id FROM members WHERE conv_id=? AND user_id!=?',
+              cid,
+              uid
+            );
+
+            peers.forEach(peer => {
+              sendUser(peer.user_id, {
+                type: 'typing',
+                conv: cid,
+                user: uid
+              });
+            });
+
+            return;
+          }
+
+          // Tín hiệu gọi.
+          const allowed = [
+            'call-offer',
+            'call-answer',
+            'call-ice',
+            'call-end',
+            'call-reject',
+            'call-busy'
+          ];
+
+          if (!allowed.includes(msg.type)) return;
+
+          const cid = Number(msg.conv);
+
+          if (!Number.isSafeInteger(cid)) return;
+          if (!(await isMember(cid, uid))) return;
+
+          const conv = await q1(
+            'SELECT type FROM convs WHERE id=?',
+            cid
+          );
+
+          if (!conv || conv.type !== 'dm') return;
+
+          const peers = await q(
+            'SELECT user_id FROM members WHERE conv_id=? AND user_id!=?',
+            cid,
+            uid
+          );
+
+          if (peers.length !== 1) return;
+
+          const payload = {
+            type: msg.type,
+            conv: cid,
+            from: uid,
+            mode: msg.mode === 'video' ? 'video' : 'audio'
+          };
+
+          if (typeof msg.sdp === 'string') {
+            payload.sdp = msg.sdp.slice(0, 200000);
+          }
+
+          if (msg.candidate && typeof msg.candidate === 'object') {
+            payload.candidate = msg.candidate;
+          }
+
+          peers.forEach(peer => {
+            sendUser(peer.user_id, payload);
+          });
+
+        } catch (err) {
+          console.error('WebSocket message error:', err);
+        }
+      });
+
+      ws.on('close', () => {
+        clients.get(uid)?.delete(ws);
+
+        if (clients.get(uid)?.size === 0) {
+          clients.delete(uid);
+        }
+      });
+
+    } catch (err) {
+      console.error('WebSocket error:', err);
+      ws.close();
+    }
+  });
+
+  // Kiểm tra nhắc lịch định kỳ.
+  setInterval(() => {
+    checkReminders().catch(err =>
+      console.error('[BOT REMINDER]', err)
+    );
+  }, 15000);
+
+  checkReminders().catch(err =>
+    console.error('[BOT REMINDER]', err)
+  );
+
+  setInterval(() => {
+    wss.clients.forEach(ws => {
+      if (!ws.isAlive) {
+        return ws.terminate();
+      }
+
+      ws.isAlive = false;
+      ws.ping();
+    });
+  }, 30000);
+
+  server.listen(PORT, () => {
+    console.log(`Trò chuyện đang chạy tại cổng ${PORT}`);
+    console.log(`${BOT_NAME} đã sẵn sàng.`);
+  });
+}
+
+main().catch(err => {
+  console.error('Không thể khởi động máy chủ:', err);
+  process.exit(1);
+});
