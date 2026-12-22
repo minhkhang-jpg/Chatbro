@@ -91,6 +91,8 @@ const wss = new WebSocketServer({ server, path: '/ws' });
 const clients = new Map();
 
 let BOT_ID = null;
+let BANK_ID = null;
+const rounds = new Map();
 const BOT_NAME = 'MinhKhang-ChatBot';
 
 const SCHEMA = [
@@ -381,9 +383,26 @@ async function setupBot() {
     BOT_ID
   );
 
+  await run(`CREATE TABLE IF NOT EXISTS wallets(
+    user_id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)`);
+
+  const bank = await q1("SELECT v FROM kv WHERE k='bank_user_id'");
+  if (bank) BANK_ID = Number(bank.v);
+  else {
+    const made = await run(
+      `INSERT INTO users(phone,name,created,pass,email)
+       VALUES(NULL,'MikaBank',?,NULL,NULL)`, Date.now());
+    BANK_ID = Number(made.lastInsertRowid);
+    await run("INSERT OR REPLACE INTO kv(k,v) VALUES('bank_user_id',?)", String(BANK_ID));
+  }
+
   const groups = await q(
     "SELECT id FROM convs WHERE type='group'"
   );
+
+  for (const g of groups) {
+    await run('INSERT OR IGNORE INTO members(conv_id,user_id) VALUES(?,?)', g.id, BANK_ID);
+  }
 
   for (const group of groups) {
     await run(
@@ -551,7 +570,7 @@ async function getPollText(pollId) {
   return output;
 }
 
-async function botSend(cid, text) {
+async function botSend(cid, text, from = BOT_ID) {
   let content = String(text || '').trim().slice(0, 4000);
 
   if (!content || !BOT_ID) return;
@@ -559,7 +578,7 @@ async function botSend(cid, text) {
   // Trong chat 1-1 giữa hai người, đánh dấu rõ tin của bot.
   const target = await q1('SELECT type FROM convs WHERE id=?', cid);
   if (target?.type === 'dm' && !(await isMember(cid, BOT_ID))) {
-    content = '🤖 ' + content;
+    content = (from === BANK_ID ? '🏦 MikaBank: ' : '🤖 ') + content;
   }
 
   const result = await run(
@@ -567,7 +586,7 @@ async function botSend(cid, text) {
      (conv_id,sender_id,text,image,created,video,reply_to,recalled)
      VALUES(?,?,?,NULL,?,NULL,NULL,0)`,
     cid,
-    BOT_ID,
+    from,
     content,
     Date.now()
   );
@@ -601,7 +620,7 @@ async function botSend(cid, text) {
 
     if (Number(member.user_id) !== Number(BOT_ID)) {
       pushTo(member.user_id, {
-        title: BOT_NAME,
+        title: from === BANK_ID ? 'MikaBank' : BOT_NAME,
         body: content.slice(0, 120),
         conv: cid
       }).catch(err => console.error('[BOT PUSH]', err));
@@ -610,6 +629,108 @@ async function botSend(cid, text) {
 }
 
 // Xử lý các lệnh của bot.
+// Xu ảo: chỉ để chơi trong ứng dụng, không nạp và không đổi ra tiền thật.
+async function balanceOf(uid) {
+  await run('INSERT OR IGNORE INTO wallets(user_id,balance) VALUES(?,10000)', uid);
+  const row = await q1('SELECT balance FROM wallets WHERE user_id=?', uid);
+  return Number(row.balance);
+}
+
+// Trừ xu; trả về false nếu không đủ số dư.
+async function takeCoins(uid, amount) {
+  const r = await run(
+    'UPDATE wallets SET balance=balance-? WHERE user_id=? AND balance>=?',
+    amount, uid, amount);
+  return Number(r.rowsAffected) === 1;
+}
+
+const addCoins = (uid, amount) =>
+  run('UPDATE wallets SET balance=balance+? WHERE user_id=?', amount, uid);
+
+async function bankCommand(cid, uid, name, command, args) {
+  const say = text => botSend(cid, text, BANK_ID);
+  const balance = await balanceOf(uid);
+
+  if (command === 'sodu') {
+    const me = await q1('SELECT phone FROM users WHERE id=?', uid);
+    return say(`${name}\nSố tài khoản: ${me.phone}\nSố dư: ${balance} xu`);
+  }
+
+  if (command === 'ck') {
+    const m = args.match(/^(\+?\d{9,15})\s+(\d{1,9})$/);
+    if (!m || Number(m[2]) < 1) return say('Cú pháp: /ck số_điện_thoại số_xu');
+    const found = await q('SELECT id,name FROM users WHERE phone LIKE ?', '%' + m[1].slice(-9));
+    if (found.length !== 1) return say('Không tìm thấy tài khoản này.');
+    const to = Number(found[0].id);
+    const amount = Number(m[2]);
+    if (to === uid) return say('Không thể chuyển cho chính mình.');
+    await balanceOf(to);
+    if (!(await takeCoins(uid, amount))) return say(`Số dư không đủ (còn ${balance} xu).`);
+    await addCoins(to, amount);
+    return say(`✅ ${name} đã chuyển ${amount} xu cho ${found[0].name}.`);
+  }
+
+  if (command === 'tiuxai') {
+    if (rounds.has(cid)) return say('Đang có một ván, hãy đặt /t số_xu hoặc /x số_xu.');
+    const bets = new Map();
+    rounds.set(cid, bets);
+    await say('🎲 Mở ván mới! Gõ /t số_xu hoặc /x số_xu trong 30 giây.');
+    setTimeout(async () => {
+      try {
+        rounds.delete(cid);
+        const result = Math.random() < 0.5 ? 'T' : 'X';
+        const lines = [];
+        const valid = [];
+        for (const [id, bet] of bets) {
+          if ((await balanceOf(id)) >= bet.amount) valid.push({ id, ...bet });
+          else lines.push(`${bet.name}: không đủ xu, hủy cược`);
+        }
+        const winners = valid.filter(v => v.side === result);
+        const losers = valid.filter(v => v.side !== result);
+        const sum = list => list.reduce((n, v) => n + v.amount, 0);
+
+        // Chia số xu khớp cược theo tỉ lệ đặt, không tạo thêm và không làm mất xu.
+        const split = (list, total) => {
+          const all = sum(list);
+          const parts = list.map(v => Math.floor(v.amount * total / all));
+          let left = total - parts.reduce((n, p) => n + p, 0);
+          return parts.map(p => (left-- > 0 ? p + 1 : p));
+        };
+
+        const matched = Math.min(sum(winners), sum(losers));
+        let pot = 0;
+        if (matched > 0) {
+          const loss = split(losers, matched);
+          for (let i = 0; i < losers.length; i++) {
+            if (loss[i] && await takeCoins(losers[i].id, loss[i])) {
+              pot += loss[i];
+              lines.push(`${losers[i].name}: thua -${loss[i]}`);
+            }
+          }
+          const gain = split(winners, pot);
+          for (let i = 0; i < winners.length; i++) {
+            await addCoins(winners[i].id, gain[i]);
+            lines.push(`${winners[i].name}: thắng +${gain[i]}`);
+          }
+        }
+        if (!matched) lines.push('Chưa đủ người ở cả hai cửa, không ai bị trừ xu.');
+        await say(`Kết quả: ${result}\n${lines.join('\n')}`);
+      } catch (err) {
+        console.error('[TIUXAI]', err);
+      }
+    }, 30000);
+    return;
+  }
+
+  const bets = rounds.get(cid);
+  if (!bets) return say('Chưa có ván nào. Gõ /tiuxai để mở.');
+  const amount = args ? Number(args) : 100;
+  if (!Number.isInteger(amount) || amount < 1) return say('Số xu không hợp lệ.');
+  if (amount > balance) return say(`Số dư không đủ (còn ${balance} xu).`);
+  bets.set(uid, { name, amount, side: command.toUpperCase() });
+  return say(`${name} chọn ${command.toUpperCase()} với ${amount} xu.`);
+}
+
 async function handleCommand(cid, senderId, content, conv) {
   const match = content.match(/^\/([a-zA-Z]+)(?:\s+([\s\S]*))?$/);
   if (!match) return false;
@@ -625,8 +746,12 @@ async function handleCommand(cid, senderId, content, conv) {
   const reply = text => botSend(cid, text);
 
   switch (command) {
+    case 'sodu':
+    case 'ck':
     case 'tiuxai':
-      await reply('🎲 ' + (Math.random() < 0.5 ? 'T' : 'X'));
+    case 't':
+    case 'x':
+      await bankCommand(cid, Number(senderId), user?.name || 'Bạn', command, args);
       return true;
 
     case 'help':
@@ -643,7 +768,11 @@ async function handleCommand(cid, senderId, content, conv) {
         '/setrules nội dung — Đặt nội quy (chủ nhóm)\n' +
         '/roll — Tung xúc xắc\n' +
         '/coin — Tung đồng xu\n' +
-        '/tiuxai — Ngẫu nhiên T hoặc X\n' +
+        '\n🏦 MikaBank (xu ảo)\n' +
+        '/sodu — Xem số dư\n' +
+        '/ck số_điện_thoại số_xu — Chuyển xu\n' +
+        '/tiuxai — Mở ván bình chọn 30 giây\n' +
+        '/t số_xu hoặc /x số_xu — Đặt cửa\n\n' +
         '/quote — Câu nói ngẫu nhiên\n' +
         '/poll câu hỏi | lựa chọn 1 | lựa chọn 2 — Tạo bình chọn\n' +
         '/vote mã số_thứ_tự — Bình chọn\n' +
@@ -1454,7 +1583,7 @@ async function main() {
 
       const cid = Number(r.lastInsertRowid);
 
-      for (const uid of new Set([...ids, BOT_ID])) {
+      for (const uid of new Set([...ids, BOT_ID, BANK_ID])) {
         await run(
           'INSERT OR IGNORE INTO members(conv_id,user_id) VALUES(?,?)',
           cid,
@@ -1527,7 +1656,7 @@ async function main() {
     if (!(await isGroupAdmin(cid, req.uid))) {
       return res.status(403).json({ error: 'Chỉ chủ nhóm mới được xóa thành viên' });
     }
-    if (uid === Number(req.uid) || uid === Number(BOT_ID) || !(await isMember(cid, uid))) {
+    if (uid === Number(req.uid) || uid === Number(BOT_ID) || uid === BANK_ID || !(await isMember(cid, uid))) {
       return res.status(400).json({ error: 'Không thể xóa thành viên này' });
     }
     const members = await q('SELECT user_id FROM members WHERE conv_id=?', cid);
