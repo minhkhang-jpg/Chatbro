@@ -1,10 +1,11 @@
 
-const CACHE = 'tc-v2';
+const CACHE = 'mika-v1';
 
 const ASSETS = [
   '/',
   '/manifest.webmanifest',
-  '/icon-192.png'
+  '/icon-192.png',
+  '/logo.png'
 ];
 
 // CÀI ĐẶT SERVICE WORKER

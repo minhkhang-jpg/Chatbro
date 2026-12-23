@@ -1578,6 +1578,10 @@ async function main() {
     res.sendFile(path.join(__dirname, 'manifest.webmanifest'))
   );
 
+  app.get('/logo.png', (req, res) =>
+    res.sendFile(path.join(__dirname, 'logo.png'))
+  );
+
   app.get('/icon-192.png', (req, res) =>
     res.sendFile(path.join(__dirname, 'icon-192.png'))
   );
