@@ -831,6 +831,39 @@ function sendBill(cid, { title, amount, sign, from, to, note }) {
     'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64'));
 }
 
+// Đoạn chat 1-1 giữa hai người dùng (không có bot) để gửi bill cho đối phương.
+async function userDmConv(uidA, uidB) {
+  const key = [Number(uidA), Number(uidB)].sort((a, b) => a - b).join('-');
+  await run(
+    `INSERT OR IGNORE INTO convs(type,dm_key,created_by,created) VALUES('dm',?,?,?)`,
+    key, Number(uidA), Date.now()
+  );
+  const conv = await q1('SELECT id FROM convs WHERE dm_key=?', key);
+  for (const u of [uidA, uidB]) {
+    await run('INSERT OR IGNORE INTO members(conv_id,user_id) VALUES(?,?)', conv.id, Number(u));
+  }
+  return Number(conv.id);
+}
+
+// Gửi bill cho người nhận trong đoạn chat riêng của hai người.
+async function sendTransferBill(fromId, toId, amount) {
+  try {
+    const from = await q1('SELECT name FROM users WHERE id=?', fromId);
+    const to = await q1('SELECT name FROM users WHERE id=?', toId);
+    const dm = await userDmConv(fromId, toId);
+    await sendBill(dm, {
+      title: 'Nhận xu',
+      amount,
+      sign: '+',
+      from: from?.name || 'Người dùng',
+      to: to?.name || 'Người dùng',
+      note: `${from?.name || 'Người dùng'} chuyển xu`
+    });
+  } catch (err) {
+    console.error('[TRANSFER BILL]', err);
+  }
+}
+
 // Mikacoin ảo: chỉ để chơi trong ứng dụng, không nạp và không đổi ra tiền thật.
 async function balanceOf(uid) {
   await run('INSERT OR IGNORE INTO wallets(user_id,balance) VALUES(?,?)', uid, INITIAL_BALANCE);
@@ -959,6 +992,7 @@ async function bankCommand(cid, uid, name, command, args) {
     await balanceOf(to);
     if (!(await takeCoins(uid, amount))) return say(`Số dư không đủ (còn ${balance.toLocaleString('vi-VN')} ${CURRENCY}).`);
     await addCoins(to, amount);
+    await sendTransferBill(uid, to, amount);
     return sendBill(cid, { title: 'Chuyển xu thành công', amount, sign: '', from: name, to: found[0].name, note: `${name} chuyển xu` });
   }
 
@@ -2034,6 +2068,7 @@ async function main() {
       throw err;
     }
 
+    await sendTransferBill(req.uid, toId, amount);
     res.json({ balance: await balanceOf(req.uid), to: to.name, amount });
   }));
 
