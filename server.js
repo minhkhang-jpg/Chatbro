@@ -632,68 +632,83 @@ async function getPollText(pollId) {
   return output;
 }
 
-// Cache danh sách trận bóng hôm nay (mọi quốc gia) trong 60 giây
-let matchCache = { date: '', fetchedAt: 0, list: [] };
+// Trận bóng THẬT từ football-data.org, lưu trong bảng kv để server ngủ dậy vẫn còn.
+// Không bao giờ tạo trận giả khi lỗi.
+let matchCache = null; // { fetchedAt, list }
+let matchRetryAt = 0;
+let matchLoading = null;
+const STATUS_MAP = {
+  SCHEDULED: 'NS', TIMED: 'NS', IN_PLAY: 'LIVE', PAUSED: 'HT', FINISHED: 'FT',
+  AWARDED: 'FT', SUSPENDED: 'SUSP', POSTPONED: 'ABD', CANCELLED: 'ABD'
+};
 
-async function getUpcomingFootballMatches(forceRefresh = false) {
+async function fetchMatches() {
+  const day = n => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+  const res = await fetch(
+    `https://api.football-data.org/v4/matches?dateFrom=${day(-3)}&dateTo=${day(7)}`,
+    { headers: { 'X-Auth-Token': process.env.FOOTBALL_DATA_API_KEY }, signal: AbortSignal.timeout(10000) }
+  );
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  return (data.matches || [])
+    .filter(m => m.homeTeam?.name && m.awayTeam?.name)
+    .map(m => ({
+      id: String(m.id),
+      country: m.area?.name || 'Quốc tế',
+      league: m.competition?.name || 'Giải đấu',
+      home: m.homeTeam.shortName || m.homeTeam.name,
+      away: m.awayTeam.shortName || m.awayTeam.name,
+      kickoff: Date.parse(m.utcDate),
+      status: STATUS_MAP[m.status] || m.status,
+      homeGoals: m.score?.fullTime?.home ?? null,
+      awayGoals: m.score?.fullTime?.away ?? null
+    }))
+    .sort((a, b) => a.kickoff - b.kickoff);
+}
+
+async function getUpcomingFootballMatches() {
+  if (!matchCache) {
+    const row = await q1("SELECT v FROM kv WHERE k='football_cache'");
+    matchCache = row ? JSON.parse(row.v) : { fetchedAt: 0, list: [] };
+  }
   const now = Date.now();
-  const dateStr = todayVN();
-
-  if (
-    !forceRefresh &&
-    matchCache.date === dateStr &&
-    now - matchCache.fetchedAt < 60000 &&
-    matchCache.list.length
-  ) {
+  // Đang có trận: 2 phút lấy lại một lần, bình thường 10 phút
+  const live = matchCache.list.some(m => m.status !== 'FT' && m.status !== 'ABD' &&
+    m.kickoff < now && now - m.kickoff < 4 * 3600000);
+  const ttl = live ? 120000 : 600000;
+  if (!process.env.FOOTBALL_DATA_API_KEY || now - matchCache.fetchedAt < ttl || now < matchRetryAt) {
     return matchCache.list;
   }
-
-  const apiKey = process.env.FOOTBALL_API_KEY;
-  if (apiKey && typeof fetch === 'function') {
-    try {
-      const res = await fetch(
-        `https://v3.football.api-sports.io/fixtures?date=${dateStr}&timezone=Asia/Ho_Chi_Minh`,
-        { headers: { 'x-apisports-key': apiKey } }
-      );
-      if (res.ok) {
-        const data = await res.json();
-        const list = (data.response || [])
-          .map((item, i) => {
-            const kickoff = Date.parse(item.fixture?.date);
-            const status = String(item.fixture?.status?.short || 'NS').toUpperCase();
-            const homeGoals = item.goals?.home;
-            const awayGoals = item.goals?.away;
-            return {
-              id: String(item.fixture?.id || `M${i + 1}`),
-              country: item.league?.country || 'Quốc tế',
-              league: item.league?.name || 'Giải đấu',
-              home: item.teams?.home?.name || 'Đội chủ nhà',
-              away: item.teams?.away?.name || 'Đội khách',
-              kickoff,
-              status,
-              homeGoals: Number.isFinite(homeGoals) ? homeGoals : null,
-              awayGoals: Number.isFinite(awayGoals) ? awayGoals : null
-            };
-          })
-          .filter(m => Number.isFinite(m.kickoff))
-          .sort((a, b) => a.kickoff - b.kickoff)
-          .slice(0, 30);
-
-        matchCache = { date: dateStr, fetchedAt: now, list };
-        return list;
+  if (!matchLoading) {
+    matchLoading = (async () => {
+      try {
+        matchCache = { fetchedAt: Date.now(), list: await fetchMatches() };
+        await run("INSERT OR REPLACE INTO kv(k,v) VALUES('football_cache',?)", JSON.stringify(matchCache));
+      } catch (err) {
+        matchRetryAt = Date.now() + 60000;
+        console.error('[FOOTBALL API]', err.message);
+      } finally {
+        matchLoading = null;
       }
-    } catch (err) {
-      console.error('[FOOTBALL API]', err.message);
-    }
+    })();
   }
+  await matchLoading;
+  return matchCache.list;
+}
 
-  const fallback = [
-    { id: 'M1', country: 'Anh', league: 'Premier League', home: 'Arsenal', away: 'Chelsea', kickoff: now + 2 * 3600000, status: 'NS', homeGoals: null, awayGoals: null },
-    { id: 'M2', country: 'Tây Ban Nha', league: 'La Liga', home: 'Real Madrid', away: 'Barcelona', kickoff: now + 4 * 3600000, status: 'NS', homeGoals: null, awayGoals: null },
-    { id: 'M3', country: 'Đức', league: 'Bundesliga', home: 'Bayern Munich', away: 'Dortmund', kickoff: now + 10 * 60000, status: 'NS', homeGoals: null, awayGoals: null }
-  ];
-  matchCache = { date: dateStr, fetchedAt: now, list: fallback };
-  return fallback;
+// Hoàn xu vé thuộc trận giả cũ (M1, M2, M3) hoặc trận quá 3 ngày không có kết quả
+async function refundDeadBets(byId) {
+  const bets = await q("SELECT * FROM football_bets WHERE status='pending'");
+  for (const bet of bets) {
+    const match = byId.get(String(bet.match_id));
+    const fake = /^M\d{1,2}$/.test(bet.match_id);
+    const stale = Date.now() - Number(bet.kickoff) > 3 * 86400000 && match?.status !== 'FT';
+    if (!fake && !stale) continue;
+    await addCoins(bet.user_id, Number(bet.amount));
+    await run("UPDATE football_bets SET status='refund', payout=? WHERE id=?", Number(bet.amount), bet.id);
+    await botSend(bet.conv_id,
+      `↩️ Hoàn ${Number(bet.amount).toLocaleString('vi-VN')} ${CURRENCY}: vé "${bet.match_label}" không có kết quả thật.`, BANK_ID);
+  }
 }
 
 async function botSend(cid, text, from = BOT_ID, image = null) {
@@ -800,15 +815,28 @@ const addCoins = (uid, amount) =>
   run('UPDATE wallets SET balance=balance+? WHERE user_id=?', amount, uid);
 
 // Tự động đối soát vé cược bóng đá khi trận có kết quả FT/AET/PEN
+let settling = false;
 async function settleFootballBets() {
+  if (settling) return; // tránh cộng xu hai lần
+  settling = true;
+  try {
+    await settlePendingBets();
+  } finally {
+    settling = false;
+  }
+}
+
+async function settlePendingBets() {
   const pendingBets = await q("SELECT * FROM football_bets WHERE status='pending'");
   if (!pendingBets.length) return;
 
-  const matches = await getUpcomingFootballMatches(true);
+  const matches = await getUpcomingFootballMatches();
   const byId = new Map(matches.map(m => [String(m.id), m]));
+  await refundDeadBets(byId);
 
   const grouped = new Map();
   for (const bet of pendingBets) {
+    if (/^M\d{1,2}$/.test(bet.match_id)) continue;
     const match = byId.get(String(bet.match_id));
     if (!match) continue;
     if (!['FT', 'AET', 'PEN'].includes(match.status)) continue;
@@ -902,11 +930,14 @@ async function bankCommand(cid, uid, name, command, args) {
 
   if (command === 'bongda') {
     const now = Date.now();
-    const allMatches = await getUpcomingFootballMatches(true);
-    const matches = allMatches.filter(m => isUpcomingMatch(m, now));
+    if (!process.env.FOOTBALL_DATA_API_KEY) {
+      return say('⚽ Chưa cấu hình FOOTBALL_DATA_API_KEY nên chưa lấy được trận thật.');
+    }
+    const allMatches = await getUpcomingFootballMatches();
+    const matches = allMatches.filter(m => isUpcomingMatch(m, now)).slice(0, 15);
 
     if (!matches.length) {
-      return say(`⚽ ${BANK_NAME} — Hiện không còn trận bóng nào chưa đá trong hôm nay.`);
+      return say(`⚽ ${BANK_NAME} — Chưa có trận nào sắp đá trong 7 ngày tới.`);
     }
 
     const lines = matches.map(m => {
@@ -930,7 +961,7 @@ async function bankCommand(cid, uid, name, command, args) {
     const amount = Number(m[3]);
     if (!Number.isSafeInteger(amount) || amount < 1) return say(`Số ${CURRENCY} đặt cược không hợp lệ.`);
 
-    const matches = await getUpcomingFootballMatches(true);
+    const matches = await getUpcomingFootballMatches();
     const target = matches.find(x => x.id.toLowerCase() === matchId.toLowerCase());
     if (!target) return say(`Không tìm thấy trận "${matchId}". Gõ /bongda để xem danh sách trận sắp diễn ra.`);
 
@@ -1089,7 +1120,7 @@ async function handleCommand(cid, senderId, content, conv) {
         `DANH SÁCH LỆNH — ${BANK_NAME} (${CURRENCY})\n` +
         '/sodu — Xem số dư\n' +
         `/ck số_điện_thoại số_tiền — Chuyển ${CURRENCY}\n` +
-        '/bongda — Xem trận bóng sắp diễn ra (mọi quốc gia)\n' +
+        '/bongda — Xem trận bóng sắp diễn ra (các giải lớn)\n' +
         '/cuoc mã_trận tên_đội số_tiền — Đặt cược (khóa trước 15p)\n' +
         '/tiuxai — Mở ván 30 giây\n' +
         '/t số_tiền — Chọn T\n' +
@@ -1126,7 +1157,7 @@ async function handleCommand(cid, senderId, content, conv) {
         `\n🏦 ${BANK_NAME} (${CURRENCY}, khởi đầu 1.000.000)\n` +
         '/sodu — Xem số dư\n' +
         `/ck số_điện_thoại số_tiền — Chuyển ${CURRENCY}\n` +
-        '/bongda — Liệt kê các trận bóng sắp diễn ra (mọi quốc gia)\n' +
+        '/bongda — Liệt kê các trận bóng sắp diễn ra (các giải lớn)\n' +
         '/cuoc mã_trận tên_đội số_tiền — Đặt cược (khóa trước 15p)\n' +
         '/tiuxai — Mở ván bình chọn 30 giây\n' +
         '/t số_tiền hoặc /x số_tiền — Đặt cửa\n\n' +
