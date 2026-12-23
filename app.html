@@ -172,6 +172,7 @@ input:focus,textarea:focus,select:focus{border-color:var(--a);box-shadow:0 0 0 4
 .lb img{animation:zoom .26s var(--ease) backwards}
 @keyframes zoom{from{transform:scale(.92);opacity:.4}to{transform:scale(1);opacity:1}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01ms!important;animation-delay:0s!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
+img[src^="data:image/svg"]{max-height:none!important;height:auto!important;aspect-ratio:360/520!important;object-fit:contain!important}
 </style>
 </head>
 

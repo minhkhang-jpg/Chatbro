@@ -696,7 +696,7 @@ async function getUpcomingFootballMatches(forceRefresh = false) {
   return fallback;
 }
 
-async function botSend(cid, text, from = BOT_ID) {
+async function botSend(cid, text, from = BOT_ID, image = null) {
   let content = String(text || '').trim().slice(0, 4000);
 
   if (!content || !BOT_ID) return;
@@ -710,10 +710,11 @@ async function botSend(cid, text, from = BOT_ID) {
   const result = await run(
     `INSERT INTO messages
      (conv_id,sender_id,text,image,created,video,reply_to,recalled)
-     VALUES(?,?,?,NULL,?,NULL,NULL,0)`,
+     VALUES(?,?,?,?,?,NULL,NULL,0)`,
     cid,
     from,
     content,
+    image,
     Date.now()
   );
 
@@ -752,6 +753,33 @@ async function botSend(cid, text, from = BOT_ID) {
       }).catch(err => console.error('[BOT PUSH]', err));
     }
   }
+}
+
+// Ảnh bill cho giao dịch xu ảo (SVG do máy chủ tạo).
+function sendBill(cid, { title, amount, sign, from, to, note }) {
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const cut = s => { const a = Array.from(String(s)); return a.length > 26 ? a.slice(0, 25).join('') + '…' : a.join(''); };
+  const color = sign === '-' ? '#ff1f45' : '#0a9d58';
+  const money = `${sign}${amount.toLocaleString('vi-VN')} ${CURRENCY}`;
+  const rows = [
+    ['Người gửi', from], ['Người nhận', to], ['Nội dung', note],
+    ['Thời gian', new Date().toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })],
+    ['Mã giao dịch', 'MK' + crypto.randomBytes(4).toString('hex').toUpperCase()]
+  ].map(([k, v], i) =>
+    `<text x="28" y="${250 + i * 46}" fill="#7a8090" font-size="14">${k}</text>` +
+    `<text x="332" y="${250 + i * 46}" text-anchor="end" font-size="14" font-weight="600">${esc(cut(v))}</text>`
+  ).join('');
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="360" height="520" viewBox="0 0 360 520" font-family="-apple-system,Arial,sans-serif" fill="#141824">` +
+    `<rect width="360" height="520" rx="22" fill="#fff"/>` +
+    `<path d="M0 22Q0 0 22 0H338Q360 0 360 22V76H0Z" fill="#0a0c18"/>` +
+    `<text x="180" y="47" text-anchor="middle" fill="#fff" font-size="22" font-weight="800">${esc(BANK_NAME)}</text>` +
+    `<circle cx="180" cy="112" r="22" fill="${color}"/><path d="M169 112l8 8 15-16" stroke="#fff" stroke-width="5" fill="none"/>` +
+    `<text x="180" y="161" text-anchor="middle" font-size="16" font-weight="600">${esc(title)}</text>` +
+    `<text x="180" y="201" text-anchor="middle" fill="${color}" font-size="30" font-weight="800">${esc(money)}</text>` +
+    `<path d="M24 220H336" stroke="#d8dbe4" stroke-dasharray="5 5"/>` + rows +
+    `<text x="180" y="496" text-anchor="middle" fill="#7a8090" font-size="12">Xu ảo trong MikaChat, không có giá trị tiền thật</text></svg>`;
+  return botSend(cid, `🧾 ${title}: ${money}`, BANK_ID,
+    'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64'));
 }
 
 // Mikacoin ảo: chỉ để chơi trong ứng dụng, không nạp và không đổi ra tiền thật.
@@ -818,7 +846,11 @@ async function settleFootballBets() {
         note = `Tỉ số hòa — hoàn ${payout.toLocaleString('vi-VN')} ${CURRENCY}`;
       }
 
-      if (payout > 0) await addCoins(bet.user_id, payout);
+      if (payout > 0) {
+        await addCoins(bet.user_id, payout);
+        const who = await q1('SELECT name FROM users WHERE id=?', bet.user_id);
+        await sendBill(bet.conv_id, { title: status === 'won' ? 'Cộng xu thắng cược' : 'Hoàn xu', amount: payout, sign: '+', from: BANK_NAME, to: who?.name || 'Người chơi', note: `Trận ${match.id}` });
+      }
       await run(
         'UPDATE football_bets SET status=?, payout=? WHERE id=?',
         status, payout, bet.id
@@ -865,7 +897,7 @@ async function bankCommand(cid, uid, name, command, args) {
     await balanceOf(to);
     if (!(await takeCoins(uid, amount))) return say(`Số dư không đủ (còn ${balance.toLocaleString('vi-VN')} ${CURRENCY}).`);
     await addCoins(to, amount);
-    return say(`✅ ${name} đã chuyển ${amount.toLocaleString('vi-VN')} ${CURRENCY} cho ${found[0].name}.`);
+    return sendBill(cid, { title: 'Chuyển xu thành công', amount, sign: '', from: name, to: found[0].name, note: `${name} chuyển xu` });
   }
 
   if (command === 'bongda') {
@@ -920,6 +952,7 @@ async function bankCommand(cid, uid, name, command, args) {
        VALUES(?,?,?,?,?,?,?,?,?,'pending',?)`,
       cid, uid, target.id, label, target.home, target.away, target.kickoff, team.slice(0, 80), amount, Date.now()
     );
+    await sendBill(cid, { title: 'Trừ xu đặt cược', amount, sign: '-', from: name, to: BANK_NAME, note: `Trận ${target.id}: ${team}` });
     const left = await balanceOf(uid);
     return say(
       `🎟️ ${BANK_NAME} — Ghi vé cược thành công\n` +
@@ -955,6 +988,7 @@ async function bankCommand(cid, uid, name, command, args) {
           return parts.map(p => (left-- > 0 ? p + 1 : p));
         };
 
+        const bills = [];
         const matched = Math.min(sum(winners), sum(losers));
         let pot = 0;
         if (matched > 0) {
@@ -962,17 +996,20 @@ async function bankCommand(cid, uid, name, command, args) {
           for (let i = 0; i < losers.length; i++) {
             if (loss[i] && await takeCoins(losers[i].id, loss[i])) {
               pot += loss[i];
+              bills.push({ title: 'Trừ xu', amount: loss[i], sign: '-', from: losers[i].name, to: BANK_NAME, note: `Ván tài xỉu: ${result}` });
               lines.push(`${losers[i].name}: thua -${loss[i].toLocaleString('vi-VN')} ${CURRENCY}`);
             }
           }
           const gain = split(winners, pot);
           for (let i = 0; i < winners.length; i++) {
             await addCoins(winners[i].id, gain[i]);
+            bills.push({ title: 'Cộng xu', amount: gain[i], sign: '+', from: BANK_NAME, to: winners[i].name, note: `Ván tài xỉu: ${result}` });
             lines.push(`${winners[i].name}: thắng +${gain[i].toLocaleString('vi-VN')} ${CURRENCY}`);
           }
         }
         if (!matched) lines.push(`Chưa đủ người ở cả hai cửa, không ai bị trừ ${CURRENCY}.`);
         await say(`Kết quả: ${result}\n${lines.join('\n')}`);
+        for (const bill of bills) await sendBill(cid, bill);
       } catch (err) {
         console.error('[TIUXAI]', err);
       }
