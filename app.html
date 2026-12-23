@@ -459,8 +459,18 @@ function listUI(dir){
   show(dir||'fwd',E('div',{class:'hdr big'},E('h1',{style:'flex:1'},'MikaChat'),me),E('div',{id:'convs'}),E('button',{class:'fab',onclick:newSheet},ic('plus'),'Chat mới'));
   drawList()
 }
+function homeHub(){
+  const bal=E('b',{style:'display:block;font-size:30px'},S.bal==null?'…':S.bal.toLocaleString('vi-VN')+' MC');
+  api('/api/wallet').then(r=>{S.bal=r.balance;bal.textContent=r.balance.toLocaleString('vi-VN')+' MC'}).catch(()=>{});
+  const open=async key=>{try{const r=await api('/api/lobby/'+key,{method:'POST'});await loadConvs();openConv(S.convs.find(c=>c.id===r.id))}catch(e){alert(e.message)}};
+  const tile=(key,name,color)=>E('button',{onclick:()=>open(key),style:'flex:1;min-height:64px;border:0;border-radius:16px;color:#fff;font:700 14px inherit;font-family:inherit;background:'+color},name);
+  return E('div',{style:'display:flex;flex-direction:column;gap:10px;padding:4px 4px 12px;flex:none'},
+    E('div',{style:'border-radius:20px;padding:16px;color:#fff;background:#0b4a3c'},E('span',{},'Ví MikaBank (xu ảo)'),bal),
+    E('div',{style:'display:flex;gap:8px'},tile('taixiu','Tài Xỉu','#92400e'),tile('baucua','Bầu Cua','#9f1239'),tile('bongda','Bóng Đá','#5b21b6')))
+}
 function drawList(){
   const list=$('#convs');if(!list)return;list.textContent='';
+  list.append(homeHub());
   if(!S.convs.length){list.append(E('div',{class:'empty'},mark(),E('h2',{},'Chưa có cuộc trò chuyện'),E('p',{},'Bấm Chat mới rồi nhập số điện thoại của bạn bè để bắt đầu.')));return}
   S.convs.forEach(c=>{
     const title=convTitle(c),last=c.last;

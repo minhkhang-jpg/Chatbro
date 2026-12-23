@@ -101,6 +101,38 @@ const clients = new Map();
 
 let BOT_ID = null;
 let BANK_ID = null;
+// Sảnh chung: mỗi sảnh một nhóm và một bot riêng
+const LOBBIES = {
+  taixiu: ['Tài Xỉu', 'Bot Xúc Xắc', 'Gõ /tiuxai để mở ván, rồi /t số_xu hoặc /x số_xu. Cần người chơi ở cả hai cửa.'],
+  baucua: ['Bầu Cua Tôm Cá', 'Bot Bầu Cua', 'Gõ /baucua con số_xu. Ví dụ: /baucua cua 10000'],
+  bongda: ['Bóng Đá', 'Bot Bình Luận', 'Gõ /bongda để xem trận, rồi /cuoc mã_trận đội số_xu']
+};
+const lobbyBots = new Map(); // conv id -> bot id
+
+async function kvId(key, create) {
+  const row = await q1('SELECT v FROM kv WHERE k=?', key);
+  if (row) return Number(row.v);
+  const id = Number((await create()).lastInsertRowid);
+  await run('INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)', key, String(id));
+  return id;
+}
+
+async function initLobbies() {
+  for (const [key, [title, botName, help]] of Object.entries(LOBBIES)) {
+    const bot = await kvId(`lobby_bot_${key}`, () => run(
+      'INSERT INTO users(phone,name,created,pass,email) VALUES(NULL,?,?,NULL,NULL)', botName, Date.now()));
+    let isNew = false;
+    const conv = await kvId(`lobby_conv_${key}`, () => {
+      isNew = true;
+      return run("INSERT INTO convs(type,title,created_by,created) VALUES('group',?,?,?)", title, bot, Date.now());
+    });
+    for (const uid of [bot, BOT_ID, BANK_ID]) {
+      await run('INSERT OR IGNORE INTO members(conv_id,user_id) VALUES(?,?)', conv, uid);
+    }
+    lobbyBots.set(conv, bot);
+    if (isNew) await botSend(conv, help, bot);
+  }
+}
 const rounds = new Map();
 const yappingJobs = new Map(); // convId -> { userId, userName, timer, content }
 const BOT_NAME = 'MinhKhang-ChatBot';
@@ -455,6 +487,7 @@ async function setupBot() {
     await ensureBotDM(user.id);
   }
 
+  await initLobbies();
   console.log(`[BOT] Đã khởi tạo ${BOT_NAME}, ID: ${BOT_ID}`);
 }
 
@@ -715,6 +748,7 @@ async function botSend(cid, text, from = BOT_ID, image = null) {
   let content = String(text || '').trim().slice(0, 4000);
 
   if (!content || !BOT_ID) return;
+  if (from === BANK_ID && lobbyBots.has(Number(cid))) from = lobbyBots.get(Number(cid));
 
   // Trong chat 1-1 giữa hai người, đánh dấu rõ tin của bot.
   const target = await q1('SELECT type FROM convs WHERE id=?', cid);
@@ -760,7 +794,7 @@ async function botSend(cid, text, from = BOT_ID, image = null) {
       msg: message
     });
 
-    if (Number(member.user_id) !== Number(BOT_ID)) {
+    if (!lobbyBots.has(Number(cid)) && Number(member.user_id) !== Number(BOT_ID)) {
       globalThis.pushTo?.(member.user_id, {
         title: from === BANK_ID ? BANK_NAME : BOT_NAME,
         body: content.slice(0, 120),
@@ -910,7 +944,7 @@ async function bankCommand(cid, uid, name, command, args) {
   if (command === 'sodu') {
     const me = await q1('SELECT phone FROM users WHERE id=?', uid);
     return say(
-      `🏦 ${BANK_NAME}\n${name}\nSố tài khoản: ${me?.phone || 'N/A'}\nSố dư: ${balance.toLocaleString('vi-VN')} ${CURRENCY}`
+      `🏦 ${BANK_NAME}\n${name}\nSố tài khoản: ${lobbyBots.has(Number(cid)) ? 'ẩn' : me?.phone || 'N/A'}\nSố dư: ${balance.toLocaleString('vi-VN')} ${CURRENCY}`
     );
   }
 
@@ -926,6 +960,20 @@ async function bankCommand(cid, uid, name, command, args) {
     if (!(await takeCoins(uid, amount))) return say(`Số dư không đủ (còn ${balance.toLocaleString('vi-VN')} ${CURRENCY}).`);
     await addCoins(to, amount);
     return sendBill(cid, { title: 'Chuyển xu thành công', amount, sign: '', from: name, to: found[0].name, note: `${name} chuyển xu` });
+  }
+
+  if (command === 'baucua') {
+    const faces = ['Bầu', 'Cua', 'Tôm', 'Cá', 'Gà', 'Nai'];
+    const m = args.match(/^(\S+)\s+(\d{1,12})$/);
+    const pick = m && faces.find(f => normalizeText(f) === normalizeText(m[1]));
+    const amount = Number(m?.[2]);
+    if (!pick || amount < 1) return say('Cú pháp: /baucua con số_xu (bầu, cua, tôm, cá, gà, nai)');
+    if (!(await takeCoins(uid, amount))) return say(`Số dư không đủ (còn ${balance.toLocaleString('vi-VN')} ${CURRENCY}).`);
+    const roll = [0, 1, 2].map(() => faces[require('crypto').randomInt(6)]);
+    const hits = roll.filter(f => f === pick).length;
+    if (hits) await addCoins(uid, amount * (hits + 1));
+    const change = hits ? amount * hits : -amount;
+    return say(`🎲 ${roll.join(' – ')}\n${name} chọn ${pick}: ${change > 0 ? '+' : ''}${change.toLocaleString('vi-VN')} ${CURRENCY}\nSố dư: ${(await balanceOf(uid)).toLocaleString('vi-VN')}`);
   }
 
   if (command === 'bongda') {
@@ -1134,6 +1182,7 @@ async function handleCommand(cid, senderId, content, conv) {
     case 'tiuxai':
     case 't':
     case 'x':
+    case 'baucua':
       await bankCommand(cid, Number(senderId), user?.name || 'Bạn', command, args);
       return true;
 
@@ -1925,6 +1974,17 @@ async function main() {
     });
   }));
 
+  app.post('/api/lobby/:key', auth, asyncRoute(async (req, res) => {
+    const conv = await q1('SELECT v FROM kv WHERE k=?', `lobby_conv_${req.params.key}`);
+    if (!LOBBIES[req.params.key] || !conv) return res.status(404).json({ error: 'Không có sảnh này' });
+    await run('INSERT OR IGNORE INTO members(conv_id,user_id) VALUES(?,?)', Number(conv.v), req.uid);
+    res.json({ id: Number(conv.v), balance: await balanceOf(req.uid) });
+  }));
+
+  app.get('/api/wallet', auth, asyncRoute(async (req, res) => {
+    res.json({ balance: await balanceOf(req.uid) });
+  }));
+
   app.post('/api/convs', auth, asyncRoute(async (req, res) => {
     const phones = [...new Set(
       (req.body.phones || []).map(normPhone).filter(Boolean)
@@ -2220,7 +2280,7 @@ async function main() {
 
       output.push({
         ...conv,
-        members,
+        members: lobbyBots.has(Number(conv.id)) ? members.map(m => ({ ...m, phone: '' })) : members,
         last: lastRow ? messageView(lastRow) : null
       });
     }
@@ -2451,7 +2511,7 @@ async function main() {
 
     for (const member of members) {
       sendUser(member.user_id, { type: 'message', msg: message });
-      if (Number(member.user_id) !== Number(req.uid) && Number(member.user_id) !== Number(BOT_ID)) {
+      if (!lobbyBots.has(cid) && Number(member.user_id) !== Number(req.uid) && Number(member.user_id) !== Number(BOT_ID)) {
         pushTo(member.user_id, {
           title: conv.type === 'group' ? `${sender.name} · ${conv.title}` : sender.name,
           body: text || (validImage ? '📷 Ảnh' : '🎬 Video'),
